@@ -1,0 +1,10 @@
+[
+    {
+        "merged": "expo.modules.mediastore.expo-media-store-release-28:/layout-watch-v20/abc_alert_dialog_button_bar_material.xml",
+        "source": "expo.modules.mediastore.expo-media-store-appcompat-1.7.0-17:/layout-watch-v20/abc_alert_dialog_button_bar_material.xml"
+    },
+    {
+        "merged": "expo.modules.mediastore.expo-media-store-release-28:/layout-watch-v20/abc_alert_dialog_title_material.xml",
+        "source": "expo.modules.mediastore.expo-media-store-appcompat-1.7.0-17:/layout-watch-v20/abc_alert_dialog_title_material.xml"
+    }
+]

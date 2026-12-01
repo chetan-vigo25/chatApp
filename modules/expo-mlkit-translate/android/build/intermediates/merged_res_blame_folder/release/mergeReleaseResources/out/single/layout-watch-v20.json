@@ -1,0 +1,10 @@
+[
+    {
+        "merged": "expo.modules.mlkittranslate.expo-mlkit-translate-release-31:/layout-watch-v20/abc_alert_dialog_title_material.xml",
+        "source": "expo.modules.mlkittranslate.expo-mlkit-translate-appcompat-1.7.0-20:/layout-watch-v20/abc_alert_dialog_title_material.xml"
+    },
+    {
+        "merged": "expo.modules.mlkittranslate.expo-mlkit-translate-release-31:/layout-watch-v20/abc_alert_dialog_button_bar_material.xml",
+        "source": "expo.modules.mlkittranslate.expo-mlkit-translate-appcompat-1.7.0-20:/layout-watch-v20/abc_alert_dialog_button_bar_material.xml"
+    }
+]

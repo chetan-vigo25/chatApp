@@ -1,0 +1,18 @@
+[
+    {
+        "merged": "expo.modules.mediastore.expo-media-store-release-28:/layout-v21/notification_action.xml",
+        "source": "expo.modules.mediastore.expo-media-store-core-1.13.1-3:/layout-v21/notification_action.xml"
+    },
+    {
+        "merged": "expo.modules.mediastore.expo-media-store-release-28:/layout-v21/notification_template_custom_big.xml",
+        "source": "expo.modules.mediastore.expo-media-store-core-1.13.1-3:/layout-v21/notification_template_custom_big.xml"
+    },
+    {
+        "merged": "expo.modules.mediastore.expo-media-store-release-28:/layout-v21/notification_action_tombstone.xml",
+        "source": "expo.modules.mediastore.expo-media-store-core-1.13.1-3:/layout-v21/notification_action_tombstone.xml"
+    },
+    {
+        "merged": "expo.modules.mediastore.expo-media-store-release-28:/layout-v21/notification_template_icon_group.xml",
+        "source": "expo.modules.mediastore.expo-media-store-core-1.13.1-3:/layout-v21/notification_template_icon_group.xml"
+    }
+]

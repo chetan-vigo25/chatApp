@@ -1,9 +1,9 @@
 <libraries>
   <library
       name=":@@:expo-modules-core::release"
-      jars="/Volumes/PortableSSD/DevData/gradle/caches/8.14.3/transforms/eec4d274898157f4772fb2f5edc9602b/transformed/out/jars/classes.jar:/Volumes/PortableSSD/DevData/gradle/caches/8.14.3/transforms/eec4d274898157f4772fb2f5edc9602b/transformed/out/jars/libs/R.jar"
-      resolved="host.exp.exponent:expo-modules-core:3.0.29"
-      folder="/Volumes/PortableSSD/DevData/gradle/caches/8.14.3/transforms/eec4d274898157f4772fb2f5edc9602b/transformed/out"
+      jars="/Volumes/PortableSSD/DevData/gradle/caches/8.14.3/transforms/d58d06f6d27ce511b3507a66a5b21e97/transformed/out/jars/classes.jar:/Volumes/PortableSSD/DevData/gradle/caches/8.14.3/transforms/d58d06f6d27ce511b3507a66a5b21e97/transformed/out/jars/libs/R.jar"
+      resolved="host.exp.exponent:expo-modules-core:3.0.30"
+      folder="/Volumes/PortableSSD/DevData/gradle/caches/8.14.3/transforms/d58d06f6d27ce511b3507a66a5b21e97/transformed/out"
       manifest="AndroidManifest.xml"
       resFolder="res"
       assetsFolder="assets"
