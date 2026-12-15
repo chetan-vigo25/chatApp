@@ -21,6 +21,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { subscribeSessionReset } from '../services/sessionEvents';
 import { waitWhilePaused } from '../services/syncPriority';
 import { normalizeMentions } from '../utils/mentions';
+import { pickMediaAvailability } from '../utils/mediaRef';
 import { getAccessToken } from '../services/secureTokenStore';
 
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
@@ -96,6 +97,7 @@ const _normalizeMessage = (msg, chat, chatId) => {
     templateParts: (msg.templateParts && typeof msg.templateParts === 'object') ? msg.templateParts : null,
     mediaGroupId: msg.mediaGroupId || null,
     mediaItems: Array.isArray(msg.mediaItems) ? msg.mediaItems : null,
+    ...pickMediaAvailability(msg),
     isViewOnce,
     viewOnce: (msg.viewOnce && typeof msg.viewOnce === 'object') ? msg.viewOnce : null,
     isForwarded: Boolean(msg.isForwarded || msg.forwardedFrom),

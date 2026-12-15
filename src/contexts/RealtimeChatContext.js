@@ -33,6 +33,7 @@ import {
 import { computeSenderType } from '../utils/messageDirection';
 import { normalizeMentions } from '../utils/mentions';
 import { extractReplyFields } from '../utils/replyFields';
+import { pickMediaAvailability } from '../utils/mediaRef';
 
 const TYPING_TTL = 10000;
 const CHAT_HIGHLIGHT_TTL = 2000;
@@ -3617,6 +3618,8 @@ export function RealtimeChatProvider({ children }) {
           // Album fields — survive the SQLite round-trip via payload JSON
           mediaGroupId: source?.mediaGroupId || null,
           mediaItems: Array.isArray(source?.mediaItems) ? source.mediaItems : null,
+          // Server-side media availability (mediaStatus / mediaUnavailableReason).
+          ...pickMediaAvailability(source),
           // Group system event — see the group-message path below. Rides the
           // payload JSON so the thread can re-render "X added Y" with names
           // resolved locally after a reload.
@@ -5180,6 +5183,7 @@ export function RealtimeChatProvider({ children }) {
           // Album fields — survive the SQLite round-trip via payload JSON
           mediaGroupId: data?.mediaGroupId || null,
           mediaItems: Array.isArray(data?.mediaItems) ? data.mediaItems : null,
+          ...pickMediaAvailability(data),
           // Group system event — lets the thread render "X added Y" with names
           // resolved from THIS device's address book instead of the frozen
           // account-name text the server had to bake in. Also rides the payload
@@ -5828,6 +5832,31 @@ export function RealtimeChatProvider({ children }) {
     };
     socket.on('group:message:media:updated', onGroupMediaUpdated);
 
+    // ─── 1:1 MEDIA REPAIRED (message:media:attached) ───
+    // The server repaired an earlier empty media row with the real upload.
+    // Persist the media fields + mediaStatus:'available' (clears any "File
+    // unavailable"), then let the open thread re-read SQLite through the
+    // existing chat:thread:update path. The chat-list preview is derived from
+    // the message type, which the repair doesn't change.
+    const onMediaAttached = (payload) => {
+      const data = unwrapPayload(payload) || payload?.data || payload;
+      if (!data || (!data.messageId && !data.clientMessageId)) return;
+      ChatDatabase.applyMediaAttached({
+        ...data,
+        messageId: normalizeId(data.messageId) || null,
+        clientMessageId: normalizeId(data.clientMessageId) || null,
+      }).then((row) => {
+        const chatId = row?.chatId || normalizeId(data.chatId);
+        const mediaId = normalizeId(data.mediaId);
+        // Clear the bubble's stale "Download failed" from the earlier refusal.
+        const reset = mediaId ? mediaDownloadManager.markRepaired(mediaId) : Promise.resolve();
+        return reset.catch(() => {}).then(() => {
+          if (chatId) DeviceEventEmitter.emit('chat:thread:update', { chatId: String(chatId) });
+        });
+      }).catch((e) => console.warn('[media:attached] persist failed:', e?.message));
+    };
+    socket.on('message:media:attached', onMediaAttached);
+
     // ─── GROUP per-message receipts (T-A-04) ──────────────────────────────
     // These used to be consumed ONLY by the open thread, so a group sender with
     // the thread closed kept grey ticks / empty "delivered to" lists until the
@@ -6062,6 +6091,7 @@ export function RealtimeChatProvider({ children }) {
       () => socket.off('group:activity:response', onGroupActivityResponse),
       // Media updated
       () => socket.off('group:message:media:updated', onGroupMediaUpdated),
+      () => socket.off('message:media:attached', onMediaAttached),
     ];
 
     attachedSocketRef.current = socket;

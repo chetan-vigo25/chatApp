@@ -5,7 +5,7 @@ import { isGroupInactive } from '../utils/inactiveGroups';
 import { setPushToken } from '../Redux/Services/Socket/socket';
 import { navigateToChat, getCurrentRouteSnapshot, getActiveChatFromRoute } from '../Redux/Services/navigationService';
 import { CALL_PUSH_EVENTS, isStaleCallPush } from './callEvents';
-import { displayIncomingCallNotifee, cancelIncomingCallNotifee, isNotifeeCallAvailable, displayMissedCallNotification } from './callNotifee';
+import { displayIncomingCallNotifee, cancelIncomingCallNotifee, isNotifeeCallAvailable, displayMissedCallNotification, watchCallActionsHeadless, wasIncomingCallEnded } from './callNotifee';
 import { isAvailable as isNativeCallKitAvailable, dismissIncoming as dismissCallKitIncoming } from '../calls/services/nativeCallService';
 import { displayGroupedMessage, isMessageGroupingAvailable, clearMessageNotification, removeMessageFromNotification, updateMessageInNotification } from './messageNotification';
 import { isPushForUser, ACTION_REPLY, ACTION_MARK_READ } from '../utils/messagePushPolicy';
@@ -1060,9 +1060,16 @@ export const registerBackgroundHandler = () => {
           console.warn('[FCM][bg] full-screen call notif failed — falling back to heads-up:', err?.message);
           try { await presentIncomingCallNotification(remoteMessage.data); } catch (_) {}
         }
+        // A Decline tapped while this JS was still starting was only persisted
+        // natively — send it now, and keep watching for one (no App.js here).
+        let declinedIds = [];
+        try { declinedIds = await watchCallActionsHeadless(); } catch (_) { declinedIds = []; }
+        const ringCallId = remoteMessage.data.callId ? String(remoteMessage.data.callId) : null;
+        // Already declined / cancelled → no "Ringing…" ack for a dead ring.
+        const ringOver = !!ringCallId && (declinedIds.includes(ringCallId) || wasIncomingCallEnded(ringCallId));
         // Ring-ack: the ring is on screen → caller may show "Ringing…".
         // Group / conference invites have no 1:1 "Ringing…" line — skip.
-        if (remoteMessage.data.callId && remoteMessage.data.isGroup !== 'true' && remoteMessage.data.isConference !== 'true') {
+        if (ringCallId && !ringOver && remoteMessage.data.isGroup !== 'true' && remoteMessage.data.isConference !== 'true') {
           try {
             const { postRingingAck } = require('../calls/services/callSignalService');
             postRingingAck(remoteMessage.data.callId);

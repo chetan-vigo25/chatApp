@@ -1,13 +1,67 @@
-import mediaService, { isDownloadPausedError, isDownloadCancelledError } from './MediaService';
+import * as FileSystem from 'expo-file-system/legacy';
+import NetInfo from '@react-native-community/netinfo';
+import mediaService, { isDownloadPausedError, isDownloadCancelledError, isMediaUnavailableError } from './MediaService';
 import localStorageService from './LocalStorageService';
+
+// True when the file a 'completed' row points at is still on disk (checks the
+// queue row's path and the media record's path, re-based for the iOS
+// container change). A 'completed' row whose file is gone must NOT block a new
+// download — that left album tiles ignoring every tap forever.
+const completedFileStillExists = async (mediaId, queueItem) => {
+  const paths = [queueItem?.localPath];
+  try {
+    const record = await localStorageService.getMediaFile(mediaId);
+    if (record?.localPath) paths.push(record.localPath);
+  } catch { /* */ }
+  for (const p of paths) {
+    if (!p) continue;
+    try {
+      if (typeof localStorageService.resolveExistingPath === 'function') {
+        if (await localStorageService.resolveExistingPath(p)) return true;
+      } else {
+        const info = await FileSystem.getInfoAsync(p);
+        if (info?.exists) return true;
+      }
+    } catch { /* try next */ }
+  }
+  return false;
+};
+
+// Owned by MediaDownloadManager (single-media bubble) or already in flight —
+// the queue must not start a second copy of the same file.
+const isHandledElsewhere = (mediaId) =>
+  (typeof mediaService.isDownloadOwned === 'function' && mediaService.isDownloadOwned(mediaId))
+  || (typeof mediaService.isDownloadInFlight === 'function' && mediaService.isDownloadInFlight(mediaId));
 
 const MAX_CONCURRENT = 3;
 const MAX_RETRIES = 2;
+// Rows parked on a network error used to wait for a connectivity FLIP
+// (reconnect hook) or the next boot. On a weak signal the phone never reports
+// offline, so album tiles stayed failed after the signal came back. Re-try
+// parked rows on this schedule while the phone says it is online (~12 min).
+const PARKED_RETRY_DELAYS_MS = [15000, 30000, 60000, 120000, 120000, 120000, 120000, 120000];
 
 class DownloadQueue {
   queue = [];
   running = new Map();
   listeners = new Set();
+  _parkedTimer = null;
+  _parkedRound = 0;
+
+  _scheduleParkedRetry() {
+    if (this._parkedTimer || this._parkedRound >= PARKED_RETRY_DELAYS_MS.length) return;
+    const delay = PARKED_RETRY_DELAYS_MS[this._parkedRound];
+    this._parkedRound += 1;
+    this._parkedTimer = setTimeout(async () => {
+      this._parkedTimer = null;
+      try {
+        const net = await NetInfo.fetch();
+        // Really offline: the reconnect hook re-arms these when it's back.
+        if (net?.isConnected === false) return;
+      } catch { /* unknown → try */ }
+      this.resumeInterrupted().catch(() => {});
+    }, delay);
+  }
 
   subscribe(listener) {
     this.listeners.add(listener);
@@ -29,7 +83,8 @@ class DownloadQueue {
     const alreadyQueued = this.queue.some((entry) => String(entry?.mediaId) === mediaId);
     const running = this.running.has(mediaId);
     const queueItem = await localStorageService.getDownloadQueueItem(mediaId);
-    const completed = queueItem?.status === 'completed';
+    const completed = queueItem?.status === 'completed'
+      && await completedFileStillExists(mediaId, queueItem);
     // User-paused items stay paused — only an explicit resume() re-adds them
     // (auto-download / boot hydration must never silently restart them).
     const paused = queueItem?.status === 'paused';
@@ -70,6 +125,7 @@ class DownloadQueue {
     }));
 
     for (const item of normalized) {
+      if (isHandledElsewhere(item.mediaId)) continue;
       if (!this.queue.some((entry) => String(entry.mediaId) === String(item.mediaId)) && !this.running.has(String(item.mediaId))) {
         this.queue.push(item);
       }
@@ -94,6 +150,11 @@ class DownloadQueue {
 
   async _run(item) {
     const mediaId = String(item.mediaId);
+    // Re-check at start: the manager may have claimed it since hydration.
+    if (typeof mediaService.isDownloadOwned === 'function' && mediaService.isDownloadOwned(mediaId)) {
+      this._drain();
+      return;
+    }
     this.running.set(mediaId, true);
     this._emit({ type: 'start', mediaId });
 
@@ -118,6 +179,14 @@ class DownloadQueue {
         },
       });
 
+      // The single-media manager took this item over meanwhile (we joined its
+      // in-flight transfer): it moves the file to the shared folder and writes
+      // the record — writing our pre-move private path would point the record
+      // at a file that no longer exists.
+      if (typeof mediaService.isDownloadOwned === 'function' && mediaService.isDownloadOwned(mediaId)) {
+        return; // finally: running cleanup + drain
+      }
+
       await localStorageService.upsertMediaFile({
         mediaId,
         chatId: item.chatId,
@@ -126,6 +195,7 @@ class DownloadQueue {
       });
 
       await localStorageService.updateDownloadQueue(mediaId, { status: 'completed', progress: 100, localPath });
+      this._parkedRound = 0; // the link works again — a later blip gets the full schedule
       this._emit({ type: 'complete', mediaId, localPath });
     } catch (error) {
       // Intentional pause/cancel — the queue row is already in its terminal
@@ -155,6 +225,21 @@ class DownloadQueue {
           error: error?.message || 'network interrupted',
         });
         this._emit({ type: 'failed', mediaId, error: error?.message || 'network interrupted' });
+        this._scheduleParkedRetry();
+        return; // finally still runs (running cleanup + drain)
+      }
+
+      // The server refused for good (typed errorCode, /resolve unavailable,
+      // 404/410 after a fresh link). MediaService parked the row as
+      // 'unavailable' — this used to overwrite it with 'failed' and re-queue,
+      // so the bubble spun, reset and retried forever. Leave it parked.
+      if (isMediaUnavailableError(error)) {
+        await localStorageService.updateDownloadQueue(mediaId, {
+          status: 'unavailable',
+          retries,
+          error: error?.message || 'media unavailable',
+        });
+        this._emit({ type: 'unavailable', mediaId, error: error?.message || 'media unavailable', reason: error?.mediaUnavailableReason || null });
         return; // finally still runs (running cleanup + drain)
       }
 

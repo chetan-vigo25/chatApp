@@ -30,7 +30,29 @@ import { getAccessToken } from '../services/secureTokenStore';
 export const CHUNKED_UPLOAD_THRESHOLD = 12 * 1024 * 1024;
 
 const SESSION_BASE = 'user/media/upload/session';
-const MAX_CONSECUTIVE_CHUNK_FAILURES = 3;
+// A single chunk is retried on 5xx / timeout / connection reset with
+// exponential backoff (1s, 2s, 4s, 8s, 16s + jitter) — about 5 tries — and the
+// offset is re-synced from the server before every retry.
+const MAX_CONSECUTIVE_CHUNK_FAILURES = 5;
+const chunkRetryDelay = (attempt) => (
+  Math.min(16000, 1000 * (2 ** Math.max(0, attempt - 1))) + Math.floor(Math.random() * 400)
+);
+// Per-chunk request timeout scaled to the chunk: allow ~64 KB/s, never less
+// than 120 s. A PUT that hangs past this is cancelled and retried (the old code
+// had NO per-chunk timeout — only the 90 s stall watchdog upstream).
+const MIN_CHUNK_TIMEOUT_MS = 120000;
+const chunkTimeoutMs = (bytes) => Math.max(MIN_CHUNK_TIMEOUT_MS, Math.ceil((Number(bytes) || 0) / (64 * 1024)) * 1000);
+
+// The server answers "this session can't continue — start a NEW one" with
+// 410 (session expired) or 422 UPLOAD_VERIFY_FAILED (stored size mismatch).
+const isFreshSessionError = (statusOrBody) => {
+  if (typeof statusOrBody === 'number') return statusOrBody === 410 || statusOrBody === 422;
+  const b = statusOrBody || {};
+  const code = String(b.errorCode || b.code || b?.data?.errorCode || b?.data?.code || '').toUpperCase();
+  const http = Number(b.statusCode || b.status || b?.response?.status || 0);
+  return code === 'UPLOAD_VERIFY_FAILED' || http === 410 || http === 422
+    || /session (has )?expired/i.test(String(b.message || ''));
+};
 // HTTP 409 is RECOVERABLE, not fatal: (a) offset mismatch — a retried/timed-out
 // chunk double-landed so the server is AHEAD of us, or (b) the per-session
 // Redis chunk lock is still held by a previous timed-out request. Both heal by
@@ -74,7 +96,14 @@ const alignChunkSize = (raw) => {
 const getSessionStatus = async (sessionId) => {
   const res = await apiCall('GET', `${SESSION_BASE}/${sessionId}`, {}, { silent: true });
   const data = res?.data || res || {};
-  return { receivedBytes: Number(data?.receivedBytes || 0) };
+  // completed/media too: the resume path below returns an already-finalized
+  // session's media instead of re-uploading (it read these fields, but this
+  // helper used to drop them).
+  return {
+    receivedBytes: Number(data?.receivedBytes || 0),
+    completed: data?.completed === true,
+    media: data?.media || null,
+  };
 };
 
 export const abortChunkSession = async (sessionId) => {
@@ -123,7 +152,7 @@ export const uploadFileInChunks = async ({
 
   // One-shot restart with a clean session; dedup-by-hash makes it cheap.
   const restartFresh = () => {
-    if (_freshRetry) throw new Error('chunked upload: session kept expiring (410)');
+    if (_freshRetry) throw new Error('chunked upload: session could not be completed (410/422 twice)');
     try { onSession?.({ sessionId: null, uri, offset: 0 }); } catch { /* row patch is best-effort */ }
     return uploadFileInChunks({
       uri, name, mimeType, fileSize, chatId, sourceHash,
@@ -355,6 +384,13 @@ export const uploadFileInChunks = async ({
         const pauseWatch = setInterval(() => {
           if (pauseRequested() || dedupHit || (signal && signal.aborted)) cancelNow();
         }, 250);
+        // Hung PUT → cancel it and let the retry path below handle it (it is a
+        // failure, not a pause/cancel).
+        let timedOut = false;
+        const chunkTimer = setTimeout(() => {
+          timedOut = true;
+          uploadTask.cancelAsync().catch(() => {});
+        }, chunkTimeoutMs(length));
         try {
           result = await uploadTask.uploadAsync();
         } catch (e) {
@@ -363,9 +399,11 @@ export const uploadFileInChunks = async ({
           if (!interrupted) throw e;
           result = null;
         } finally {
+          clearTimeout(chunkTimer);
           clearInterval(pauseWatch);
           if (signal) { try { signal.removeEventListener('abort', onAbort); } catch { /* best-effort */ } }
         }
+        if (timedOut && !interrupted) throw new Error('chunk timed out');
         if (interrupted) {
           // Persist the resume point, then surface the intent — these messages
           // are the pipeline's control-flow markers (treated as paused/
@@ -389,9 +427,10 @@ export const uploadFileInChunks = async ({
         failed = true;
       }
 
-      if (!failed && status === 410) {
-        // Server reset the session (assembly temp file gone) — the old
-        // session is unrecoverable; restart once from scratch.
+      if (!failed && isFreshSessionError(status)) {
+        // 410: server reset the session (expired / assembly temp file gone).
+        // 422 UPLOAD_VERIFY_FAILED: stored size mismatch. Either way the old
+        // session is unrecoverable; restart once with a NEW session.
         return restartFresh();
       }
 
@@ -421,7 +460,7 @@ export const uploadFileInChunks = async ({
         if (consecutiveFailures > MAX_CONSECUTIVE_CHUNK_FAILURES) {
           throw new Error(`chunked upload failed at offset ${offset}${status ? ` (HTTP ${status})` : ''}`);
         }
-        await wait(800 * consecutiveFailures);
+        await wait(chunkRetryDelay(consecutiveFailures));
         // Re-sync with the server — it may have received part of the chunk.
         try {
           const statusRes = await getSessionStatus(sessionId);
@@ -458,13 +497,13 @@ export const uploadFileInChunks = async ({
       { silent: true, retryOnNetwork: true, timeout: 180000 }
     );
   } catch (err) {
-    const httpStatus = Number(err?.response?.status || err?.statusCode || 0);
-    if (httpStatus === 410) return restartFresh();
+    // apiCall(silent) rejects an HTTP error with the server's JSON body.
+    if (isFreshSessionError(err)) return restartFresh();
     throw err;
   }
   const completeData = completeRes?.data || completeRes || {};
   if (!completeData?.media) {
-    if (/session expired/i.test(String(completeData?.message || ''))) return restartFresh();
+    if (isFreshSessionError(completeRes) || isFreshSessionError(completeData)) return restartFresh();
     throw new Error(completeData?.message || 'chunked upload: completion returned no media');
   }
 

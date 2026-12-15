@@ -78,11 +78,12 @@ import {
 import { getServerOffsetMs, observeServerTime } from './services/callServerClock';
 import { getPendingDeclines, clearPendingDeclines } from '../../modules/expo-call-ui';
 import {
-  cancelAllIncomingCallNotifee, consumeInitialNotifeeCall, displayIncomingCallNotifee,
+  cancelAllIncomingCallNotifee, silenceIncomingCallNotifee, consumeInitialNotifeeCall, displayIncomingCallNotifee,
   startOngoingCallNotification, stopOngoingCallNotification,
   isDeviceLockedNow, returnToLockScreen, addDeviceLockListener,
   displayRingReminderNotification,
   setShowWhenLockedNative, displayMissedCallNotification, setCallActiveNative,
+  nativeOwnsIncomingRing,
   peekInitialCallLaunch, hideCallLaunchCover,
 } from '../firebase/callNotifee';
 import { notifyIncomingCall } from './services/callNotifyService';
@@ -943,6 +944,9 @@ export const CallProvider = ({ children }) => {
   // for the caller. Vibration only buzzes for the incoming side.
   const startRinging = useCallback((direction) => {
     if (direction === 'incoming') {
+      // Android (current native build): the ring service is already ringing and
+      // vibrating — see nativeOwnsIncomingRing. Older builds keep the in-app ring.
+      if (Platform.OS === 'android' && nativeOwnsIncomingRing()) return;
       try { Vibration.vibrate([0, 900, 700, 900], true); } catch (_) {}
       playRingtone();
     } else {
@@ -2368,7 +2372,15 @@ export const CallProvider = ({ children }) => {
         // app-socket path already gates this; this engine path didn't) DOUBLE-
         // RANG the device and, worse, played through the silent switch
         // (playsInSilentModeIOS) — a phone on silent still rang out loud.
-        if (!(Platform.OS === 'ios' && nativeCall.isAvailable())) startRinging('incoming');
+        // Android off-screen (background / locked): the OS call notification is
+        // the ringer, same rule as the app-socket path. The ringtone can now
+        // keep playing in the background (ringtoneService staysActiveInBackground),
+        // so an in-app ring here would ring with NO visible UI — the exact
+        // "call aati rehti hai, banner nahi aata" report.
+        const engineRingInApp = Platform.OS === 'ios'
+          ? !nativeCall.isAvailable()
+          : AppState.currentState === 'active';
+        if (engineRingInApp) startRinging('incoming');
         armRingTimeout();
         // Surface a native OS incoming-call screen if CallKeep is wired up.
         if (payload?.callId) {
@@ -3041,12 +3053,26 @@ export const CallProvider = ({ children }) => {
 
     if (__DEV__) console.log('[CALL][APP][startCall] STEP 4 dispatched START_OUTGOING', { signalId, isGroup, peerIds, wantSpeaker, chatId });
 
+    // Ringback starts WITH "Calling…" (WhatsApp parity). It used to wait for
+    // the call:ring ack below (up to 4s) plus any socket rebuild before it —
+    // seconds of silence on a "Calling…" screen, and an early hang-up never
+    // heard a ring at all. Every early exit below (abort / glare / busy /
+    // unavailable) already stops it; the ownership effect covers ENDED/RESET.
+    startRinging('outgoing');
+
     // Busy gate over the reliable app socket: rings the callee instantly AND
     // tells us if they're already on another call. A no/late ack falls through
     // as "not busy" so the WebRTC path still works if the server can't answer.
-    const ack = await ringCall({
-      callId: signalId, toUserIds: peerIds, media, isGroup, groupName: opts.groupName,
-    });
+    let ack;
+    try {
+      ack = await ringCall({
+        callId: signalId, toUserIds: peerIds, media, isGroup, groupName: opts.groupName,
+      });
+    } catch (err) {
+      // No ring timeout is armed yet — never leave the ringback looping.
+      stopRinging();
+      throw err;
+    }
     if (__DEV__) console.log('[CALL][APP][startCall] STEP 5 ringCall ack', ack);
     // Only abort if the call was genuinely cancelled/ended during the ring. Use
     // the SYNCHRONOUS endedRef (set by finalizeEnd) — NOT stateRef.current.status,
@@ -3056,6 +3082,7 @@ export const CallProvider = ({ children }) => {
     // WebRTC dial (no callId → the callee never connects → no camera/mic).
     if (endedRef.current) {
       if (__DEV__) console.log('[CALL][APP][startCall] ABORT after ring — call was cancelled/ended');
+      stopRinging();
       // The instant hang-up's call:cancel may have raced this ring's server-side
       // setup (cancel processed first → nothing to cancel then). The ring ack
       // has LANDED now, so server state exists — re-send the cancel; idempotent
@@ -3134,8 +3161,13 @@ export const CallProvider = ({ children }) => {
     };
     if (__DEV__) console.log('[CALL][APP][startCall] STEP 6 → engine CMD.START_CALL (WebRTC dial)', startPayload);
     sendCmd(startPayload);
-    // Caller hears a ringback; auto-give-up after the ring window.
-    startRinging('outgoing');
+    // Android: START_CALL → AudioRoute.start → InCallManager takes audio focus
+    // (GAIN_TRANSIENT), which pauses an expo-av ringback that is already
+    // playing. Restart it here, after the engine command — the exact order
+    // that has always worked. iOS never calls icm.start() (CallKit owns the
+    // session), so the early ringback keeps playing without a restart blip.
+    if (Platform.OS === 'android') startRinging('outgoing');
+    // Auto-give-up after the ring window.
     armRingTimeout();
     // Group: when the ring window closes on a CONNECTED call, drop everyone who
     // never answered (the plain ring timeout above only handles nobody-answered).
@@ -4219,6 +4251,36 @@ export const CallProvider = ({ children }) => {
       // Already ringing (e.g. WebRTC arrived first, or it rang notification-only in
       // the background) → record the signal id.
       if (!snap.signalId && payload?.callId) dispatch({ type: ACT.SET_SIGNAL, signalId: payload.callId });
+      // ENGINE-FIRST ring on an Android app that is in the background but
+      // UNLOCKED: the media-server ring staged INCOMING without posting any OS
+      // notification (displayIncomingCall is iOS-only) and this socket ring
+      // used to post nothing either — no heads-up, no Answer button, the call
+      // rang out unseen. Post the CallStyle now that the signaling id is known.
+      // Locked phones are covered by the ring effect's lock hand-back; a
+      // visible app by its pop-up effect.
+      if (Platform.OS === 'android' && !snap.signalId && payload?.callId
+        && !snap.accepted && !snap.answeredAt && !acceptingRef.current && !endedRef.current
+        && AppState.currentState !== 'active' && !isDeviceLockedNow()) {
+        stopRinging();
+        const p = snap.peer || {};
+        displayIncomingCallNotifee({
+          _src: 'engineFirst',
+          callId: payload.callId,
+          callerId: p.id,
+          callerName: snap.isGroup ? (snap.groupName || 'Group call') : (p.name || 'Unknown'),
+          callerDisplayName: snap.isGroup ? (snap.groupName || 'Group call') : (p.name || null),
+          callerUserName: p.userName || null,
+          callerHideContact: p.hideContact ? 'true' : 'false',
+          callerMobile: p.mobile || null,
+          callerImage: p.avatar || null,
+          callType: snap.media === 'video' ? 'video' : 'audio',
+          media: snap.media,
+          isGroup: !!snap.isGroup,
+          isConference: !!snap.isConference,
+          groupId: snap.groupId || null,
+          groupName: snap.groupName || null,
+        });
+      }
       // The ring is being ASSERTED again (backend re-ring, push replay, recovery
       // pull). That is by definition a "present this call" event, so a banner the
       // user swiped away earlier must come back with it.
@@ -4551,7 +4613,12 @@ export const CallProvider = ({ children }) => {
     // surface at all: pressing Home/Back took the call screen away and the call
     // went on ringing invisibly until it landed as "Missed" — reproduced on
     // device, the ring notification was gone in 2 of 3 locked rings.
-    if (Platform.OS !== 'android' || (appVisible && !isDeviceLockedNow())) cancelAllIncomingCallNotifee();
+    // SILENCE, not cancel: the call is still ringing. cancelAllIncomingCallNotifee
+    // dead-marks every shown id natively ("cancelled" for 120s), so when the user
+    // then left the app mid-ring the hand-back re-post was refused ("ring skipped
+    // — call already cancelled"): no banner, no ringtone, while the caller rang
+    // on (A063 13:31:51, 2026-12-15).
+    if (Platform.OS !== 'android' || (appVisible && !isDeviceLockedNow())) silenceIncomingCallNotifee();
     // CRITICAL de-dup: converge on the SAME CallKit UUID the native iOS VoIP push
     // uses. The backend mints one RFC4122 `uuid` per call; the AppDelegate reports
     // CallKit with THAT uuid, while this JS socket path would otherwise mint its
@@ -5216,6 +5283,10 @@ export const CallProvider = ({ children }) => {
       // out to be dead is still ended by the server's call:ended / the
       // connect watchdog.
       const answeredOnCallKit = !!data?._voip && (pushAcceptPendingRef.current || !!data?._answeredOnCallKit);
+      const liveSnap = stateRef.current;
+      const liveSameCall = !!data?.callId && !endedRef.current
+        && liveSnap.status === CALL_STATUS.INCOMING
+        && String(liveSnap.signalId || '') === String(data.callId);
       if (pushClass === 'aged' && answeredOnCallKit) {
         markCallEvent('push:aged-but-answered', { callId: data?.callId });
       } else if (pushClass === 'aged' && data?._voip && data?.uuid && !data?._callKitChecked) {
@@ -5230,9 +5301,19 @@ export const CallProvider = ({ children }) => {
           if (again) again({ ...data, _callKitChecked: true, _answeredOnCallKit: answered });
         });
         return;
+      } else if (pushClass === 'aged' && liveSameCall) {
+        // This exact call is ALREADY ringing here off the live socket — the
+        // push is just its notification being tapped / its full-screen intent
+        // landing more than 12s after the dial. The socket ring is proof it is
+        // live; treating it as aged cancelled the ring's own notification and
+        // blacklisted the id for 120s, leaving only the small strip (or
+        // nothing after Home) while the caller kept ringing.
+        markCallEvent('push:aged-but-live', { callId: data?.callId });
       } else if (pushClass === 'aged') {
         if (__DEV__) console.log('[CALL][APP] aged call push — verifying with server before ringing', { callId: data?.callId });
-        cancelAllIncomingCallNotifee();
+        // Silence, but do NOT dead-mark the id: a still-ringing answer from the
+        // server must be able to post the ring again.
+        silenceIncomingCallNotifee();
         pullStillRingingInvites();
         return;
       }
@@ -5488,7 +5569,7 @@ export const CallProvider = ({ children }) => {
     // notification back as the app leaves the foreground (Android; iOS rings via
     // CallKit, which we neither cancelled nor need to restore) and stop the
     // in-app ringtone so the notification channel is the only thing ringing.
-    const handBack = ({ locked = false } = {}) => {
+    const handBack = ({ locked = false, initial = false } = {}) => {
       if (Platform.OS !== 'android') return;
       // Same accept-in-flight guard as the pop-up effect: backgrounding the app
       // in the instant between `accept()` and the `accepted` commit must not
@@ -5521,9 +5602,22 @@ export const CallProvider = ({ children }) => {
       // yank the user back into the ring screen they just left (the app
       // "flickering" back on every Home press). The FIRST ring still takes over
       // a locked screen — that banner is posted natively when the push lands.
-      const ringNotification = Platform.OS === 'android'
+      // EXCEPT a ring that ARRIVES on an already-locked phone while the app is
+      // not on screen (app alive in the background, socket connected). The
+      // comment above assumed the native push posts that first full-screen
+      // ring — but the backend only pushes to OFFLINE callees, so for a live
+      // socket nothing ever did: the quiet card rang in the shade on a dark
+      // screen, no call screen ("call aati rehti hai, banner nahi aata"). The
+      // user has seen no ring screen yet, so this first hand-back posts the
+      // FULL-SCREEN CallStyle (wakes the screen + call UI over the keyguard,
+      // exactly what the push path shows). Only once per mount (`initial`) and
+      // only when the app is not already visible over the keyguard, so the
+      // Home/lock re-launch loop described above cannot come back.
+      const firstRingOnLockedScreen = initial && locked && AppState.currentState !== 'active';
+      const ringNotification = (Platform.OS === 'android' && !firstRingOnLockedScreen)
         ? displayRingReminderNotification
         : displayIncomingCallNotifee;
+      if (__DEV__ && firstRingOnLockedScreen) console.log('[CALL][APP] ring arrived on a locked screen → full-screen call notification', { callId: id });
       ringNotification({
         _src: 'handBack',
         callId: id,
@@ -5563,7 +5657,7 @@ export const CallProvider = ({ children }) => {
     // screen. Watch the lock state too, and put the notification back whenever
     // the device is (or goes) locked while the call is still ringing.
     const unlisten = addDeviceLockListener((locked) => { if (locked) handBack({ locked: true }); });
-    if (Platform.OS === 'android' && isDeviceLockedNow()) handBack({ locked: true });
+    if (Platform.OS === 'android' && isDeviceLockedNow()) handBack({ locked: true, initial: true });
     return () => { try { sub.remove(); } catch (_) { /* */ } try { unlisten(); } catch (_) { /* */ } };
   }, [state.status, state.notificationOnly, startRinging, stopRinging]);
 

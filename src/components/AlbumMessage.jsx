@@ -5,6 +5,7 @@ import { BlurView } from 'expo-blur';
 import { toSecureMediaUri, mediaResolve } from '../utils/mediaService';
 import { generateLocalVideoThumbnail } from '../utils/thumbnailGenerator';
 import useMediaDownload from '../hooks/useMediaDownload';
+import downloadQueue from '../services/DownloadQueue';
 import UploadRing from './UploadRing';
 import BlurGateImage from './BlurGateImage';
 
@@ -381,12 +382,33 @@ export default function AlbumMessage({
   lockedIdxRef.current = lockedIdx;
   const tileStatesRef = useRef(tileStates);
   tileStatesRef.current = tileStates;
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
   const downloadAll = useCallback(() => {
     lockedIdxRef.current.forEach((i) => {
       const p = controlsRef.current[i]?.requestDownload?.();
       if (p?.catch) p.catch(() => {});
     });
-  }, []);
+    // Items behind the "+N" overlay have no mounted tile, so they were never
+    // downloaded — swiping to them in the viewer hit an expired link and
+    // "Couldn't download". Queue them too (WhatsApp downloads the whole
+    // album). DownloadQueue.add is a no-op for files already on disk.
+    if (isMine) return;
+    (itemsRef.current || []).slice(MAX_VISIBLE).forEach((it, k) => {
+      const mid = normalizeMediaId(it?.mediaId);
+      if (!mid || it?.localUri) return;
+      downloadQueue.add({
+        mediaId: mid,
+        chatId,
+        messageType: it?.fileCategory || 'image',
+        filename: it?.mediaMeta?.fileName || mid || `${MAX_VISIBLE + k}`,
+        mediaUrl: it?.mediaUrl || null,
+        messageId,
+        fileSize: Number(it?.mediaMeta?.fileSize || 0) || null,
+        contentHash: it?.mediaMeta?.contentHash || null,
+      }).catch(() => {});
+    });
+  }, [isMine, chatId, messageId]);
   const pauseAllDownloads = useCallback(() => {
     lockedIdxRef.current.forEach((i) => controlsRef.current[i]?.pauseDownload?.());
   }, []);

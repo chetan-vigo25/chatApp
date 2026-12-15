@@ -714,8 +714,9 @@ export const uploadMediaFile = async ({
     // chunked cap by design).
     const plainPayload = action?.payload;
     const plainMsg = String(plainPayload?.message || plainPayload?.error || '');
-    const sizeRejected = (plainPayload?.statusCode === 400 || plainPayload?.status === 400)
-      && /size exceeds .*limit/i.test(plainMsg);
+    const sizeRejected = String(plainPayload?.errorCode || plainPayload?.code || '').toUpperCase() === 'UPLOAD_TOO_LARGE'
+      || ((plainPayload?.statusCode === 400 || plainPayload?.status === 400)
+        && /size exceeds .*limit/i.test(plainMsg));
     const mime = String(file.type || '');
     const chunkableCategory = mime.startsWith('video') || (!mime.startsWith('image') && !mime.startsWith('audio'));
     if (sizeRejected && chunkableCategory && fileSize > 0) {

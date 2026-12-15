@@ -96,6 +96,14 @@ const getCallUi = () => {
 };
 const isCallUi = () => Platform.OS === 'android' && !!getCallUi();
 
+// Android builds whose native ring service plays the (looping) incoming
+// ringtone + vibration for the whole ring — app open, backgrounded, locked or
+// killed. The in-app ringtone must stay off there, or two ringtones play.
+export const nativeOwnsIncomingRing = () => {
+  if (!isCallUi()) return false;
+  try { return getCallUi().ringsNatively?.() === true; } catch (_) { return false; }
+};
+
 // ---- backend 2: notifee ----
 let _notifee = null;
 let _consts = null;
@@ -143,6 +151,44 @@ const strData = (obj) => {
 
 // Normalise a backend call payload → the FCM-style `data` shape CallProvider's
 // push handlers expect, then fire the right CALL_PUSH_EVENT.
+// Unknown (older RN without listenerCount) → assume a listener, i.e. the old
+// emit-only behaviour.
+const hasListener = (eventType) => {
+  try {
+    const count = DeviceEventEmitter.listenerCount?.(eventType);
+    return typeof count === 'number' ? count > 0 : true;
+  } catch (_) {
+    return true;
+  }
+};
+
+const rejectWithoutProvider = (payload) => {
+  if (!payload?.callId) return;
+  if (__DEV__) console.log('[CALL][APP][push] DECLINE with no CallProvider mounted → sending call:reject directly', { callId: payload.callId });
+  try {
+    // Lazy: keeps this module's import graph small (it also runs headless).
+    const { rejectCallDetached } = require('../calls/services/callSignalService');
+    rejectCallDetached({ callId: payload.callId, callerId: payload.callerId || null });
+  } catch (err) {
+    console.warn('[callNotif] direct reject failed:', err?.message);
+  }
+};
+
+// An Answer that reached JS before CallProvider mounted (the app is still
+// opening its activity) would be emitted to nobody and lost — the native side
+// already consumed it. Park it; consumeInitialNotifeeCall replays it once the
+// provider is listening. (A ring-body tap is not parked: the socket's pending
+// pull already recovers a live ring, and replaying a stale one would re-ring.)
+const PARKED_ACTION_MAX_AGE_MS = 60000;
+let parkedAction = null;
+
+const takeParkedAction = () => {
+  const p = parkedAction;
+  parkedAction = null;
+  if (!p || Date.now() - p.at > PARKED_ACTION_MAX_AGE_MS) return null;
+  return p;
+};
+
 const emitCallAction = (action, data) => {
   const payload = {
     type: 'call',
@@ -162,7 +208,21 @@ const emitCallAction = (action, data) => {
     _fullScreen: true,
   };
   if (action === 'decline') {
-    DeviceEventEmitter.emit(CALL_PUSH_EVENTS.REJECT, payload);
+    // Only a mounted CallProvider listens for REJECT. Removing the app from
+    // Recents destroys the activity (and with it the React tree) while the
+    // process and this module-level listener stay alive — the Decline then
+    // went into an emitter nobody was listening on, the ring stopped locally,
+    // and the caller rang the full ~40 s (A063 13:06:33, 2026-12-15). With no
+    // provider to own the call, send the reject ourselves; the app socket is
+    // module-level and queues the emit until it is authenticated.
+    if (hasListener(CALL_PUSH_EVENTS.REJECT)) {
+      DeviceEventEmitter.emit(CALL_PUSH_EVENTS.REJECT, payload);
+    } else {
+      rejectWithoutProvider(payload);
+    }
+  } else if (action === 'accept' && !hasListener(CALL_PUSH_EVENTS.ACCEPT)) {
+    if (__DEV__) console.log('[CALL][APP][push] call action before CallProvider mounted → parked', { action, callId: payload.callId });
+    parkedAction = { action, data, at: Date.now() };
   } else if (action === 'accept') {
     // ONLY ACCEPT — do NOT also emit INCOMING. onPushAccept builds the ringing
     // state itself (fromAccept → full connect path, NOT notification-only). The
@@ -596,6 +656,27 @@ export const cancelAllIncomingCallNotifee = async () => {
   }
 };
 
+// Take every incoming ring down WITHOUT the 120s native "cancelled" memory
+// (cancelIncomingCall marks the id dead). For an AGED push that is only being
+// VERIFIED with the server: if the server says the call is still ringing, its
+// re-ring must be allowed to post the notification again — with the dead-mark
+// from cancelAllIncomingCallNotifee it was silently blocked (wasIncomingCancelled
+// / native render / startRingService all refuse), so a live call rang on the
+// caller's side with nothing on the callee's.
+export const silenceIncomingCallNotifee = async () => {
+  if (isCallUi()) {
+    try { getCallUi().cancelAllIncomingCalls?.(); } catch (_) { /* */ }
+  }
+  const ids = Array.from(shownCallIds);
+  shownCallIds.clear();
+  clearRingPostMemory();
+  const notifee = getNotifee();
+  if (!notifee) return;
+  for (const id of ids) {
+    try { await notifee.cancelNotification(notifId(id)); } catch (_) { /* best-effort */ }
+  }
+};
+
 // ===== missed-call notification (WhatsApp-style "Missed voice/video call") =====
 // A normal, DISMISSIBLE notification (not CallStyle / not full-screen) left in the
 // tray when an incoming call is never answered — ring timeout, caller cancelled,
@@ -752,6 +833,33 @@ export const registerNotifeeForeground = () => {
   }
 };
 
+// Headless (process started by the call push, no React tree): App.js never ran
+// registerNotifeeForeground, so a native Decline was only persisted and nothing
+// in this process ever sent it — the caller rang the full ~40 s (A063 13:22:24,
+// 2026-12-15). Listen for call actions here too, and send any decline that was
+// already persisted. Returns the call ids whose decline was sent.
+export const watchCallActionsHeadless = async () => {
+  if (!isCallUi()) return [];
+  registerNotifeeForeground();
+  try {
+    const { flushPersistedDeclines } = require('../calls/services/callSignalService');
+    return await flushPersistedDeclines();
+  } catch (_) {
+    return [];
+  }
+};
+
+// True once the user declined this ring or the caller cancelled it (native memory).
+export const wasIncomingCallEnded = (callId) => {
+  if (!callId || !isCallUi()) return false;
+  try {
+    const ui = getCallUi();
+    return typeof ui?.wasIncomingCancelled === 'function' && !!ui.wasIncomingCancelled(String(callId));
+  } catch (_) {
+    return false;
+  }
+};
+
 // ===== background events (killed/backgrounded) =====
 export const registerNotifeeBackground = () => {
   // notifee REQUIRES a background event handler to be registered at the top level
@@ -800,7 +908,11 @@ export const consumeInitialNotifeeCall = async () => {
   // CallStyle backend: the launching action (Answer tap / full-screen / body).
   if (isCallUi()) {
     try {
-      const action = getCallUi().getInitialCallAction();
+      let action = getCallUi().getInitialCallAction();
+      if (!action?.action) {
+        const parked = takeParkedAction();
+        if (parked) action = { ...(parked.data || {}), action: parked.action };
+      }
       if (__DEV__) console.log('[callNotif] cold-start launch action', action ? { action: action.action, callId: action.callId, hasCaller: !!action.callerId } : null);
       if (action?.action) {
         // Fire on the next tick (not +800ms). CallProvider only calls this once

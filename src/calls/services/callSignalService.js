@@ -183,6 +183,55 @@ export const rejectCallSignal = ({ callId, callerId, cause }) => {
   return emitSocketEvent('call:reject', { callId, callerId, ...endFields(cause) });
 };
 
+// ── Decline with no CallProvider mounted (Android) ──────────────────────────
+// A process started by the call push (app killed / removed from Recents) runs
+// JS headless: no React tree, so AuthContext never starts the app socket and
+// CallProvider (which replays persisted declines) never mounts. call:reject has
+// no REST twin, so a queued emit would never leave the device and the caller
+// rang the full ~40 s (A063 13:22:24, 2026-12-15). Start the socket for it; the
+// queued emit flushes on 'authenticated'.
+const ensureAppSocket = async () => {
+  try {
+    if (getSocket()) return;
+    // Lazy: initSocket is only needed on this headless path.
+    const { initSocket } = require('../../Redux/Services/Socket/socket');
+    if (__DEV__) console.log('[CALL][APP][signal] no app socket (headless) → starting it to deliver the decline');
+    await initSocket({
+      osName: Device.osName || (Platform.OS === 'ios' ? 'iOS' : 'Android'),
+      appVersion: Constants?.expoConfig?.version || '1.0.0',
+      brand: Device.brand || Device.manufacturer || 'unknown',
+    });
+  } catch (_) { /* best-effort: nothing else can carry the reject */ }
+};
+
+export const rejectCallDetached = async ({ callId, callerId }) => {
+  if (!callId) return;
+  rejectCallSignal({ callId, callerId });
+  await ensureAppSocket();
+};
+
+// Send the declines CallActionReceiver persisted while no JS listener was
+// observing. Cleared BEFORE sending so CallProvider's own replay (on auth) and
+// this one never both send the same entry.
+export const flushPersistedDeclines = async () => {
+  if (Platform.OS !== 'android') return [];
+  let pending = [];
+  try {
+    const ui = require('../../../modules/expo-call-ui');
+    pending = ui.getPendingDeclines() || [];
+    if (pending.length) ui.clearPendingDeclines();
+  } catch (_) { return []; }
+  if (!pending.length) return [];
+  const { selectDeclinesToSend } = require('../callPushGuards');
+  const { send } = selectDeclinesToSend(pending, { now: Date.now() });
+  send.forEach(({ callId, callerId }) => {
+    if (__DEV__) console.log('[CALL][APP] sending persisted native DECLINE', { callId });
+    rejectCallSignal({ callId, callerId });
+  });
+  if (send.length) await ensureAppSocket();
+  return send.map((d) => String(d.callId));
+};
+
 // ── Conference (multi-party) signaling ──────────────────────────────────────
 // Same callId as the live call; the backend converts the 1:1 into a conference
 // on the first invite and becomes the authoritative roster source.

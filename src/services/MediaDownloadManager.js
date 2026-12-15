@@ -1,7 +1,13 @@
 import * as FileSystem from 'expo-file-system/legacy';
+import NetInfo from '@react-native-community/netinfo';
 import { moveReceivedToWhatsappFolder } from '../utils/whatsappMediaFolders';
-import mediaService, { isDownloadPausedError, isDownloadCancelledError } from './MediaService';
+import mediaService, {
+  isDownloadPausedError,
+  isDownloadCancelledError,
+  isMediaUnavailableError,
+} from './MediaService';
 import localStorageService from './LocalStorageService';
+import downloadQueue from './DownloadQueue';
 
 export const MEDIA_DOWNLOAD_STATUS = {
   NOT_DOWNLOADED: 'NOT_DOWNLOADED',
@@ -11,10 +17,52 @@ export const MEDIA_DOWNLOAD_STATUS = {
   FAILED: 'FAILED',
 };
 
-const RETRY_LIMIT = 2;
-const RETRY_DELAY_MS = 900;
+// WhatsApp-like persistence: a lift / network switch / weak signal must not
+// fail a download. 1 try + 4 backoff retries (~15s of retrying), and while the
+// device is OFFLINE we wait for the network instead of burning attempts.
+const RETRY_DELAYS_MS = [1000, 2000, 4000, 8000];
+const OFFLINE_WAIT_MS = 2 * 60 * 1000;
+// Weak signal while the phone still reports ONLINE (lift, 1 bar, congested
+// Wi-Fi): the quick retries above are spent in ~3 min of stalls, and the
+// reconnect auto-retry never fires because connectivity never flipped — the
+// bubble sat on a retry icon after the signal came back. Keep trying slowly
+// (each attempt resumes from the partial bytes) for this long before giving up.
+const SLOW_RETRY_DELAYS_MS = [10000, 20000, 30000];
+const TRANSIENT_PERSIST_MS = 10 * 60 * 1000;
 
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const isOnlineNow = async () => {
+  try {
+    const s = await NetInfo.fetch();
+    return s?.isConnected !== false && s?.isInternetReachable !== false;
+  } catch {
+    return true; // unknown → just try
+  }
+};
+
+// Resolves true as soon as the network is back, false after timeoutMs.
+const waitForOnline = (timeoutMs) => new Promise((resolve) => {
+  let done = false;
+  let unsubscribe = null;
+  const finish = (value) => {
+    if (done) return;
+    done = true;
+    clearTimeout(timer);
+    try { if (unsubscribe) unsubscribe(); } catch { /* */ }
+    resolve(value);
+  };
+  const timer = setTimeout(() => finish(false), timeoutMs);
+  try {
+    unsubscribe = NetInfo.addEventListener((s) => {
+      if (s?.isConnected && s?.isInternetReachable !== false) finish(true);
+    });
+  } catch {
+    finish(true);
+  }
+});
+
+const isIntegrityError = (err) => /hash mismatch|size mismatch/i.test(String(err?.message || ''));
 
 const normalizeId = (value) => {
   if (value == null) return null;
@@ -101,8 +149,60 @@ class MediaDownloadManager {
   listeners = new Set();
   inFlight = new Map();
   stateById = new Map();
+  // mediaId → 'pause' | 'cancel' requested while the run was BETWEEN network
+  // attempts (backoff / waiting for the network) — no native task to stop then.
+  stopBetweenAttempts = new Map();
   initialized = false;
   initPromise = null;
+
+  constructor() {
+    // Bridge DownloadQueue → manager state. After an app kill, interrupted
+    // single-media downloads are re-run by DownloadQueue.hydratePending /
+    // resumeInterrupted, whose events the chat screen never heard — the ring
+    // stayed frozen at its old progress forever. Mirror them here (only for
+    // items this manager isn't itself running) so the bubble follows along.
+    try {
+      downloadQueue.subscribe((event = {}) => {
+        const key = event?.mediaId ? String(event.mediaId) : null;
+        if (!key || this.inFlight.has(key)) return;
+        const current = this.stateById.get(key);
+        switch (event.type) {
+          case 'start':
+          case 'progress':
+            this.setState(key, {
+              status: MEDIA_DOWNLOAD_STATUS.DOWNLOADING,
+              progress: Math.max(
+                Number(current?.progress || 0),
+                Math.max(0, Math.min(100, Number(event.progress || 0)))
+              ),
+              error: null,
+            });
+            break;
+          case 'complete':
+            if (event.localPath) {
+              this.setState(key, {
+                status: MEDIA_DOWNLOAD_STATUS.DOWNLOADED,
+                progress: 100,
+                localPath: event.localPath,
+                error: null,
+              });
+            }
+            break;
+          case 'failed':
+          case 'unavailable':
+            if (current?.status === MEDIA_DOWNLOAD_STATUS.DOWNLOADING) {
+              this.setState(key, {
+                status: MEDIA_DOWNLOAD_STATUS.FAILED,
+                error: event.error || 'download failed',
+              });
+            }
+            break;
+          default:
+            break;
+        }
+      });
+    } catch { /* queue bridge is best-effort */ }
+  }
 
   subscribe(listener) {
     if (typeof listener !== 'function') return () => {};
@@ -273,6 +373,12 @@ class MediaDownloadManager {
 
     const key = String(mediaId);
     if (this.inFlight.has(key)) {
+      // Resume tapped while the run is still between attempts: withdraw the
+      // pending pause/cancel instead of letting the old run honour it.
+      if (this.stopBetweenAttempts.has(key)) {
+        this.stopBetweenAttempts.delete(key);
+        this.setState(key, { status: MEDIA_DOWNLOAD_STATUS.DOWNLOADING, error: null });
+      }
       return this.inFlight.get(key);
     }
 
@@ -291,20 +397,52 @@ class MediaDownloadManager {
     }
 
     const run = (async () => {
+      // Claim the media for the WHOLE run (incl. backoff / offline waits) so
+      // DownloadQueue's boot/reconnect resume never starts a second copy.
+      mediaService.claimDownload(key);
       this.setState(key, {
         status: MEDIA_DOWNLOAD_STATUS.DOWNLOADING,
-        progress: 0,
+        progress: Number(this.getState(key)?.progress || 0),
         localPath: null,
         error: null,
       });
 
+      const chatIdForRecord = options?.chatId || identity.chatId || message?.chatId;
       let finalError = null;
+      let localPath = null;
 
-      for (let attempt = 0; attempt <= RETRY_LIMIT; attempt += 1) {
+      this.stopBetweenAttempts.delete(key);
+      const runStartedAt = Date.now();
+      // Backoff that ends early on a pause/cancel tap, so the stop takes
+      // effect at once instead of after a 30s slow-retry wait.
+      const waitBetweenAttempts = async (ms) => {
+        const until = Date.now() + ms;
+        while (Date.now() < until && !this.stopBetweenAttempts.has(key)) {
+          await wait(Math.min(500, until - Date.now()));
+        }
+      };
+      const throwIfStopped = () => {
+        const stop = this.stopBetweenAttempts.get(key);
+        if (!stop) return;
+        this.stopBetweenAttempts.delete(key);
+        throw new Error(stop === 'cancel' ? 'download cancelled' : 'download paused');
+      };
+
+      for (let attempt = 0; ; attempt += 1) {
+        // Offline: wait for the network (ring keeps spinning, like WhatsApp)
+        // instead of failing in milliseconds and burning the retry budget.
+        if (!(await isOnlineNow())) {
+          const back = await waitForOnline(OFFLINE_WAIT_MS);
+          if (!back && !this.stopBetweenAttempts.has(key)) {
+            finalError = new Error('Network error: device offline');
+            break;
+          }
+        }
         try {
-          let localPath = await mediaService.downloadToLocal({
+          throwIfStopped();
+          localPath = await mediaService.downloadToLocal({
             mediaId: key,
-            chatId: options?.chatId || identity.chatId || message?.chatId,
+            chatId: chatIdForRecord,
             messageType: identity.messageType,
             // ORIGINAL upload name first (mediaMeta.fileName is where it lives);
             // the caption-text fallback named cache files after the caption and
@@ -332,47 +470,8 @@ class MediaDownloadManager {
               }
             },
           });
-
-          // Android: one shared file in the WhatsApp-style folder
-          // (Android/media/<pkg>/TalksTry/Media/TalksTry Images/…) instead of a
-          // private copy + a separate gallery copy — so a gallery delete
-          // reaches the chat. See utils/whatsappMediaFolders.
-          const sharedPath = await moveReceivedToWhatsappFolder(localPath, identity.messageType);
-          const movedToShared = Boolean(sharedPath && sharedPath !== localPath);
-          if (movedToShared) localPath = sharedPath;
-
-          await localStorageService.upsertMediaFile({
-            mediaId: key,
-            id: key,
-            chatId: options?.chatId || identity.chatId || message?.chatId,
-            messageType: identity.messageType,
-            localPath,
-            serverUrl: identity.mediaUrl,
-            thumbnailUrl: identity.mediaThumbnailUrl,
-            metadata: identity.mediaMeta || {},
-            downloadStatus: MEDIA_DOWNLOAD_STATUS.DOWNLOADED,
-            downloadProgress: 100,
-            downloadedAt: Date.now(),
-            lastError: null,
-            createdAtTs: Number(message?.timestamp || Date.now()),
-          });
-
-          this.setState(key, {
-            status: MEDIA_DOWNLOAD_STATUS.DOWNLOADED,
-            progress: 100,
-            localPath,
-            error: null,
-          });
-
-          // Auto-save to device gallery — only when the file did NOT go to the
-          // shared folder (that one IS the gallery copy already).
-          if (!movedToShared) {
-            try {
-              mediaService.saveToDeviceMedia(localPath, identity.messageType).catch(() => {});
-            } catch {}
-          }
-
-          return localPath;
+          finalError = null;
+          break;
         } catch (error) {
           // Intentional stop — NOT a failure. Keep progress for the paused
           // ring, don't retry, don't mark the media row FAILED.
@@ -395,30 +494,106 @@ class MediaDownloadManager {
           }
 
           finalError = error;
-
-          if (attempt < RETRY_LIMIT) {
-            await wait(RETRY_DELAY_MS * (attempt + 1));
-            continue;
+          // Retrying can't help: the server refused even a fresh URL, or the
+          // disk is full. A repeated integrity failure means the server serves
+          // different bytes — one re-download is enough to rule out a glitch.
+          if (isMediaUnavailableError(error) || /storage full/i.test(String(error?.message || ''))) break;
+          if (isIntegrityError(error) && attempt >= 1) break;
+          let delay;
+          if (attempt < RETRY_DELAYS_MS.length) {
+            delay = RETRY_DELAYS_MS[attempt];
+          } else if (Date.now() - runStartedAt < TRANSIENT_PERSIST_MS) {
+            const slow = attempt - RETRY_DELAYS_MS.length;
+            delay = SLOW_RETRY_DELAYS_MS[Math.min(slow, SLOW_RETRY_DELAYS_MS.length - 1)];
+          } else {
+            break;
           }
+          await waitBetweenAttempts(delay);
         }
+      }
+
+      if (!finalError && localPath) {
+        // Bookkeeping is OUTSIDE the network retry: a failure here used to
+        // re-download the whole file (and on Android drop another copy in the
+        // gallery folder). The bytes are on disk — never throw them away.
+        let movedToShared = false;
+        try {
+          // Android: one shared file in the WhatsApp-style folder
+          // (Android/media/<pkg>/TalksTry/Media/TalksTry Images/…) instead of a
+          // private copy + a separate gallery copy — so a gallery delete
+          // reaches the chat. See utils/whatsappMediaFolders.
+          const sharedPath = await moveReceivedToWhatsappFolder(localPath, identity.messageType);
+          if (sharedPath && sharedPath !== localPath) {
+            localPath = sharedPath;
+            movedToShared = true;
+          }
+        } catch (moveErr) {
+          console.warn('[MEDIA:DOWNLOAD] move to shared folder failed (keeping private copy):', moveErr?.message || moveErr);
+        }
+
+        try {
+          await localStorageService.upsertMediaFile({
+            mediaId: key,
+            id: key,
+            chatId: chatIdForRecord,
+            messageType: identity.messageType,
+            localPath,
+            serverUrl: identity.mediaUrl,
+            thumbnailUrl: identity.mediaThumbnailUrl,
+            metadata: identity.mediaMeta || {},
+            downloadStatus: MEDIA_DOWNLOAD_STATUS.DOWNLOADED,
+            downloadProgress: 100,
+            downloadedAt: Date.now(),
+            lastError: null,
+            createdAtTs: Number(message?.timestamp || Date.now()),
+          });
+        } catch (recordErr) {
+          console.warn('[MEDIA:DOWNLOAD] record write failed (file kept):', recordErr?.message || recordErr);
+        }
+        // Keep the queue row pointing at the FINAL path (it held the pre-move
+        // private path, which no longer exists after the shared-folder move).
+        localStorageService.updateDownloadQueue(key, {
+          status: 'completed',
+          progress: 100,
+          localPath,
+        }).catch(() => {});
+
+        this.setState(key, {
+          status: MEDIA_DOWNLOAD_STATUS.DOWNLOADED,
+          progress: 100,
+          localPath,
+          error: null,
+        });
+
+        // Auto-save to device gallery — only when the file did NOT go to the
+        // shared folder (that one IS the gallery copy already).
+        if (!movedToShared) {
+          try {
+            mediaService.saveToDeviceMedia(localPath, identity.messageType).catch(() => {});
+          } catch {}
+        }
+
+        return localPath;
       }
 
       const errorMessage = finalError?.message || 'download failed';
 
-      await localStorageService.upsertMediaFile({
-        mediaId: key,
-        id: key,
-        chatId: options?.chatId || identity.chatId || message?.chatId,
-        messageType: identity.messageType,
-        serverUrl: identity.mediaUrl,
-        thumbnailUrl: identity.mediaThumbnailUrl,
-        metadata: identity.mediaMeta || {},
-        downloadStatus: MEDIA_DOWNLOAD_STATUS.FAILED,
-        downloadProgress: Number(this.getState(key)?.progress || 0),
-        downloadedAt: null,
-        lastError: errorMessage,
-        createdAtTs: Number(message?.timestamp || Date.now()),
-      });
+      try {
+        await localStorageService.upsertMediaFile({
+          mediaId: key,
+          id: key,
+          chatId: chatIdForRecord,
+          messageType: identity.messageType,
+          serverUrl: identity.mediaUrl,
+          thumbnailUrl: identity.mediaThumbnailUrl,
+          metadata: identity.mediaMeta || {},
+          downloadStatus: MEDIA_DOWNLOAD_STATUS.FAILED,
+          downloadProgress: Number(this.getState(key)?.progress || 0),
+          downloadedAt: null,
+          lastError: errorMessage,
+          createdAtTs: Number(message?.timestamp || Date.now()),
+        });
+      } catch { /* state below still flips to FAILED */ }
 
       this.setState(key, {
         status: MEDIA_DOWNLOAD_STATUS.FAILED,
@@ -428,6 +603,7 @@ class MediaDownloadManager {
       throw finalError || new Error(errorMessage);
     })().finally(() => {
       this.inFlight.delete(key);
+      mediaService.releaseDownload(key);
     });
 
     this.inFlight.set(key, run);
@@ -442,7 +618,12 @@ class MediaDownloadManager {
   async pause(mediaId) {
     if (!mediaId) return false;
     const key = String(mediaId);
-    const paused = await mediaService.pauseDownload(key);
+    let paused = await mediaService.pauseDownload(key);
+    if (!paused && this.inFlight.has(key)) {
+      // Between attempts (backoff / offline wait): stop before the next one.
+      this.stopBetweenAttempts.set(key, 'pause');
+      paused = true;
+    }
     if (paused) {
       this.setState(key, {
         status: MEDIA_DOWNLOAD_STATUS.PAUSED,
@@ -468,6 +649,9 @@ class MediaDownloadManager {
   async cancel(mediaId) {
     if (!mediaId) return;
     const key = String(mediaId);
+    if (this.inFlight.has(key) && !mediaService.activeDownloads?.has?.(key)) {
+      this.stopBetweenAttempts.set(key, 'cancel');
+    }
     await mediaService.cancelDownload(key);
     this.setState(key, {
       status: MEDIA_DOWNLOAD_STATUS.NOT_DOWNLOADED,
@@ -475,6 +659,28 @@ class MediaDownloadManager {
       localPath: null,
       error: null,
     });
+  }
+
+  // message:media:attached repaired this media on the server: a FAILED /
+  // parked-unavailable bubble must go back to "Tap to download" (it kept
+  // showing "Download failed" from the refusal that has since been fixed).
+  // Never touches a download that is running, paused or already done.
+  async markRepaired(mediaId) {
+    if (!mediaId) return;
+    const key = String(mediaId);
+    if (this.inFlight.has(key)) return;
+    const status = this.stateById.get(key)?.status;
+    if (status === MEDIA_DOWNLOAD_STATUS.DOWNLOADED
+      || status === MEDIA_DOWNLOAD_STATUS.DOWNLOADING
+      || status === MEDIA_DOWNLOAD_STATUS.PAUSED) return;
+    await localStorageService.removeFromDownloadQueue(key).catch(() => {});
+    if (status) {
+      this.setState(key, {
+        status: MEDIA_DOWNLOAD_STATUS.NOT_DOWNLOADED,
+        progress: 0,
+        error: null,
+      });
+    }
   }
 
   async getCachedMediaMap() {

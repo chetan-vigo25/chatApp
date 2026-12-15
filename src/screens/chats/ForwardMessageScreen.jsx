@@ -11,6 +11,7 @@ import {
   Alert,
   Animated,
   Keyboard,
+  DeviceEventEmitter,
 } from 'react-native';
 import { useTheme } from '../../contexts/ThemeContext';
 import { useSelector } from 'react-redux';
@@ -23,6 +24,13 @@ import { businessPeerIdSet, isBusinessRow } from '../../utils/businessChat';
 import ChatCache from '../../services/ChatCache';
 import ChatDatabase from '../../services/ChatDatabase';
 import OutboxWorker from '../../services/OutboxWorker';
+import {
+  buildForwardMediaRef,
+  getMediaItems,
+  isOutboundMediaType,
+  normaliseOutboundType,
+  readSendRefusal,
+} from '../../utils/mediaRef';
 import { resolveDisplayName as resolveCanonicalName } from '../../services/contactNameStore';
 import AppSearchBar from '../../components/AppSearchBar';
 // 1-1 avatar = same rule as the chat list: photo, else the first letter of the
@@ -265,6 +273,9 @@ export default function ForwardMessageScreen({ navigation, route }) {
 
       // Send each message to each selected chat as a NEW message
       let sentCount = 0;
+      // Media with nothing the server can point at (own upload that never
+      // finished: no server mediaId and only a local file path).
+      let unforwardableCount = 0;
       for (const chatId of selectedReceivers) {
         const chat = allChats.find(c => getChatId(c) === chatId);
         if (!chat) continue;
@@ -288,6 +299,22 @@ export default function ForwardMessageScreen({ navigation, route }) {
 
           const sendEvent = isGroup ? 'group:message:send' : 'message:send';
 
+          // A media forward must carry the server's media reference (24-hex
+          // mediaId, or mediaItems[] for an album) — the server refuses a media
+          // message without one (MEDIA_REF_REQUIRED). The bare mediaUrl it used
+          // to send could even be this device's file:// path.
+          const isMedia = isOutboundMediaType(msg.type);
+          const mediaRef = isMedia ? buildForwardMediaRef(msg) : null;
+          if (isMedia && !mediaRef.ok) {
+            unforwardableCount++;
+            continue;
+          }
+          const { messageType: refType, ...mediaWire } = mediaRef?.fields || {};
+          const wireType = isMedia ? (refType || normaliseOutboundType(msg.type)) : (msg.type || 'text');
+          const mediaFields = isMedia
+            ? mediaWire
+            : { mediaUrl: msg.mediaUrl || '', mediaMeta: msg.mediaMeta || {} };
+
           // The ORIGINAL sender (not the forwarder). The server sets the canonical
           // forwardedFrom and echoes it back; we never claim the current user as
           // the original sender. Use the source message's sender if we have it.
@@ -302,9 +329,8 @@ export default function ForwardMessageScreen({ navigation, route }) {
             ? {
                 groupId,
                 text: msg.text || '',
-                messageType: msg.type || 'text',
-                mediaUrl: msg.mediaUrl || '',
-                mediaMeta: msg.mediaMeta || {},
+                messageType: wireType,
+                ...mediaFields,
                 isForwarded: true,
                 // Original-sender ref (when known) so the server can persist the
                 // canonical forwardedFrom and every receiver renders the label.
@@ -321,11 +347,10 @@ export default function ForwardMessageScreen({ navigation, route }) {
               }
             : {
                 receiverId,
-                messageType: msg.type || 'text',
+                messageType: wireType,
                 chatType: 'private',
                 text: msg.text || '',
-                mediaUrl: msg.mediaUrl || '',
-                mediaMeta: msg.mediaMeta || {},
+                ...mediaFields,
                 isForwarded: true,
                 ...(originalSender ? { forwardedFrom: originalSender } : {}),
                 chatId: chatIdForCache,
@@ -346,6 +371,13 @@ export default function ForwardMessageScreen({ navigation, route }) {
             type: msg.type || 'text',
             mediaUrl: msg.mediaUrl || '',
             mediaMeta: msg.mediaMeta || {},
+            // The bubble keeps the source row's local media (instant preview);
+            // the ids are the server's, so a later reconcile matches them.
+            ...(mediaWire.mediaId ? { mediaId: mediaWire.mediaId } : {}),
+            ...(mediaWire.mediaItems ? {
+              mediaItems: getMediaItems(msg),
+              mediaGroupId: mediaWire.mediaGroupId,
+            } : {}),
             senderId: currentUserId,
             senderName: currentUserName,
             chatId: chatIdForCache,
@@ -373,6 +405,8 @@ export default function ForwardMessageScreen({ navigation, route }) {
           queue.push({
             event: sendEvent,
             payload: sendPayload,
+            tempId,
+            chatId: chatIdForCache,
             outbox: { clientMessageId: tempId, chatId: chatIdForCache, payload: sendPayload },
           });
 
@@ -393,22 +427,47 @@ export default function ForwardMessageScreen({ navigation, route }) {
       (async () => {
         try { await ChatDatabase.upsertMessages(localRows); } catch (_) {}
       })();
+      // A terminal refusal (MEDIA_REF_REQUIRED / MEDIA_ACCESS_DENIED /
+      // MEDIA_UNAVAILABLE, or retryable:false) can never succeed on replay:
+      // show the bubble as failed and drop its outbox row, instead of a clock
+      // icon that the outbox re-sends forever.
+      const markRefused = (item) => {
+        ChatDatabase.outboxRemove(item.tempId, { acked: false }).catch(() => {});
+        ChatDatabase.updateMessageStatus(item.tempId, 'failed').catch(() => {});
+        try { ChatCache.updateMessage(item.chatId, item.tempId, { status: 'failed' }); } catch (_) {}
+        DeviceEventEmitter.emit('chat:thread:update', { chatId: item.chatId });
+      };
       const emitInOrder = async (queue) => {
         for (const item of queue) {
           await new Promise((resolve) => {
             const timer = setTimeout(resolve, FORWARD_ACK_TIMEOUT_MS);
-            socket.emit(item.event, item.payload, (ack) => {
-              clearTimeout(timer);
-              if (ack?.error) console.warn('[Forward] send ack error:', ack.error);
-              resolve();
-            });
-            ChatDatabase.outboxEnqueue({ ...item.outbox, notBefore: Date.now() + 4000 })
+            // Durable copy first, so a refusal that beats the enqueue can't
+            // leave a row behind for the outbox to replay.
+            const enqueued = ChatDatabase.outboxEnqueue({ ...item.outbox, notBefore: Date.now() + 4000 })
               .then(() => OutboxWorker.wake())
               .catch(() => {});
+            socket.emit(item.event, item.payload, (ack) => {
+              clearTimeout(timer);
+              const refusal = readSendRefusal(ack);
+              if (refusal) {
+                console.warn('[Forward] send refused:', {
+                  code: refusal.code, message: refusal.message, retryable: refusal.retryable,
+                });
+                if (refusal.terminal) enqueued.then(() => markRefused(item));
+              }
+              resolve();
+            });
           });
         }
       };
       sendQueues.forEach((queue) => { emitInOrder(queue).catch(() => {}); });
+
+      if (unforwardableCount > 0) {
+        showToast(unforwardableCount === 1
+          ? "This media isn't uploaded yet and can't be forwarded"
+          : `${unforwardableCount} media items aren't uploaded yet and can't be forwarded`);
+      }
+      if (sentCount === 0) return;
 
       const chatCount = selectedReceivers.length;
 

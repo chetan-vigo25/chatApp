@@ -25,7 +25,12 @@ import expo.modules.kotlin.modules.ModuleDefinition
 // Bumped to _v2 (APP-13): a notification channel is IMMUTABLE once created, so
 // adding the ringtone sound + DND bypass requires a new channel id — the old
 // "calls_fullscreen" channel keeps whatever settings it was first created with.
-const val CHANNEL_ID = "calls_fullscreen_v2"
+// _v3 (2026-12-11): the channel is SILENT — CallForegroundService plays the
+// looping ringtone itself (the channel sound played once and was cut off as soon
+// as the full-screen ring screen showed). A channel's sound can't be removed in
+// place, hence the new id; the old one is deleted in ensureChannel.
+const val CHANNEL_ID = "calls_fullscreen_v3"
+private const val OLD_CHANNEL_ID = "calls_fullscreen_v2"
 const val EVENT_NAME = "onCallAction"
 // Emitted whenever the keyguard locks/unlocks (screen off, screen on while
 // locked, or user-present unlock). Drives the privacy overlay: MainActivity
@@ -81,6 +86,9 @@ class ExpoCallUiModule : Module() {
   // (OnActivityEntersForeground) so app content is bounced behind the lock screen
   // when no call justifies showing over it.
   @Volatile private var callActive: Boolean = false
+  fun isCallActive(): Boolean = callActive
+
+  private var lifecycleCallbacks: android.app.Application.ActivityLifecycleCallbacks? = null
 
   // True while JS has a listener on EVENT_NAME. Anything emitted while this is
   // false is lost, so call actions are parked in CallUiBus.pending instead.
@@ -92,6 +100,12 @@ class ExpoCallUiModule : Module() {
     Events(EVENT_NAME, LOCK_EVENT)
 
     Function("isAvailable") { true }
+
+    // True on builds whose ring service plays the incoming ringtone itself
+    // (CallForegroundService.startRinger). JS skips its own incoming ringtone on
+    // those so the two never ring together — and keeps it on older native builds
+    // that a newer JS bundle may still run on.
+    Function("ringsNatively") { true }
 
     // True while the keyguard is up (device locked) — used to keep the privacy
     // overlay on even when showWhenLocked has made AppState report 'active'.
@@ -185,6 +199,12 @@ class ExpoCallUiModule : Module() {
     // back on only while a call is in progress (LK6). API 27+ uses the proper
     // setShowWhenLocked/setTurnScreenOn; older devices fall back to window flags.
     Function("setShowWhenLocked") { show: Boolean ->
+      // A ring is live natively but JS doesn't know yet: a cold-started app
+      // mounts as IDLE and sends `false` before it has processed the call —
+      // that hid the ring screen behind the lock screen for ~2s (A063
+      // 2026-12-11 19:33:49.6 → 51.2). Call end still disarms: the cancel stops
+      // the ring and setCallActive(false) runs disarmMain().
+      if (!show && (isRingLive() || wasRecentCallLaunch())) return@Function
       val activity = appContext.currentActivity ?: return@Function
       activity.runOnUiThread {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
@@ -248,6 +268,14 @@ class ExpoCallUiModule : Module() {
     // keyguard backstop below bounces any over-keyguard foreground behind the lock
     // screen so app content never leaks over it (APP-3).
     Function("setCallActive") { active: Boolean ->
+      // The call that justified the last launch is over: stop excusing
+      // over-keyguard resumes for it (only on a real active→idle transition, so
+      // a launch consumed before JS ever reported the call is still covered).
+      if (callActive && !active) {
+        clearCallLaunch()
+        // The call that armed show-over-lock is over (see armForRing).
+        disarmMain()
+      }
       callActive = active
     }
 
@@ -400,7 +428,14 @@ class ExpoCallUiModule : Module() {
     }
 
     Function("stopOngoingCall") {
-      appContext.reactContext?.let { CallForegroundService.stop(it) }
+      // The service is holding an INCOMING ring, not an ongoing call: leave it.
+      // A cold-started app mounts IDLE and its "no ongoing call" cleanup stopped
+      // the ring service (ring silent + notification gone for ~2s, A063
+      // 19:33:49.588). Rings end through cancelIncoming / cancelAllIncoming.
+      if (!(CallForegroundService.ringingCallId != null && isRingLive())) {
+        appContext.reactContext?.let { CallForegroundService.stop(it) }
+      }
+      Unit
     }
 
     Function("getInitialCallAction") {
@@ -416,6 +451,12 @@ class ExpoCallUiModule : Module() {
     // Alive app (e.g. backgrounded) re-launched by an Answer / body / full-screen
     // tap → the new intent is delivered here; route it straight into JS.
     OnNewIntent { intent ->
+      // Re-arm show-over-lock BEFORE readCallIntent strips the marker (see
+      // showOverLockForCall). onNewIntent precedes onResume, so the window is
+      // eligible over the keyguard by the time WM decides its visibility.
+      if (intent.getStringExtra(EXTRA_CALL_ACTION) != null) {
+        appContext.currentActivity?.let { showOverLockForCall(it) }
+      }
       // readCallIntent CONSUMES the action (strips it from the intent), so if JS
       // is not listening yet — the app is still booting after the full-screen
       // intent opened it, and the user taps Answer — emitting here drops the
@@ -439,7 +480,24 @@ class ExpoCallUiModule : Module() {
     // showWhenLocked so it can resume over the keyguard for calls). During a call
     // (callActive) the over-keyguard foreground is legitimate — leave it.
     OnActivityEntersForeground {
+      appContext.currentActivity?.let { a ->
+        if (callActive || isFreshCallLaunch(a.intent) || isRingLive() || wasRecentCallLaunch()) {
+          showOverLockForCall(a)
+        } else {
+          // Visible with no call: DISARM, so locking the phone drops the app
+          // behind the keyguard (LK6). It was armed when it last stopped.
+          setOverLock(a, false)
+        }
+      }
       if (callActive) return@OnActivityEntersForeground
+      // A call is RINGING right now (natively known) or a call launch was just
+      // consumed: the over-keyguard foreground is the ring screen itself. Both
+      // checks are native on purpose — JS's setCallActive(true) arrives tens of
+      // ms after the full-screen intent resumes us (an alive app gets the FSI via
+      // onNewIntent, which strips the marker BEFORE onResume), and that gap is
+      // where a locked phone's ring screen was bounced behind the lock screen:
+      // "banner nahi aata, call bajti rehti hai" (A063, 2026-12-11).
+      if (isRingLive() || wasRecentCallLaunch()) return@OnActivityEntersForeground
       val activity = appContext.currentActivity ?: return@OnActivityEntersForeground
       // COLD-START full-screen call launch: on a killed app + locked phone, the
       // full-screen intent brings this activity over the keyguard BEFORE the JS
@@ -467,7 +525,7 @@ class ExpoCallUiModule : Module() {
         return@OnActivityEntersForeground
       }
       activity.window?.decorView?.postDelayed({
-        if (!callActive && km.isKeyguardLocked) {
+        if (!callActive && !isRingLive() && !wasRecentCallLaunch() && km.isKeyguardLocked) {
           try { activity.moveTaskToBack(true) } catch (_: Exception) {}
         }
       }, 700)
@@ -476,14 +534,78 @@ class ExpoCallUiModule : Module() {
     OnCreate {
       CallUiBus.module = this@ExpoCallUiModule
       registerLockReceiver()
+      registerStopArm()
     }
     OnDestroy {
       if (CallUiBus.module === this@ExpoCallUiModule) CallUiBus.module = null
       unregisterLockReceiver()
+      unregisterStopArm()
     }
   }
 
   fun emit(payload: Map<String, Any?>) = sendEvent(EVENT_NAME, payload)
+
+  // Make the activity eligible to show over the keyguard + wake the screen for a
+  // call, natively. JS turns showWhenLocked OFF whenever it is idle, and that
+  // runtime value lives in system_server's ActivityRecord — it SURVIVES the
+  // process being killed. A killed app's call launch therefore restarted the
+  // activity with show-when-locked still false (the manifest flag is ignored for
+  // a restored record): WM paused it at once ("sleep"), so a locked phone showed
+  // no call screen, only the shade card (A063, 2026-12-11, 18:46:28). JS would
+  // turn it back on only after booting (30s in debug) — far too late.
+  private fun showOverLockForCall(activity: android.app.Activity) = setOverLock(activity, true)
+
+  // turnScreenOn defaults to `on`. The stop-arm passes false: an activity armed
+  // with turnScreenOn is RESUMED over the keyguard on the next wake (measured
+  // A063 19:08:34 — resumed, bounced by the backstop 60ms later). Show-when-
+  // locked alone keeps it behind the keyguard until a launch brings it up, and
+  // the call's full-screen intent wakes the screen by itself.
+  private fun setOverLock(activity: android.app.Activity, on: Boolean, turnScreenOn: Boolean = on) {
+    activity.runOnUiThread {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+        activity.setShowWhenLocked(on)
+        activity.setTurnScreenOn(turnScreenOn)
+      } else {
+        @Suppress("DEPRECATION")
+        val swl = WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED
+        @Suppress("DEPRECATION")
+        val tso = WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+        if (on) activity.window.addFlags(swl) else activity.window.clearFlags(swl)
+        if (turnScreenOn) activity.window.addFlags(tso) else activity.window.clearFlags(tso)
+      }
+    }
+  }
+
+  // Track the live MainActivity instance (companion mainActivityRef) so the
+  // NATIVE ring path can arm it before posting the full-screen intent — see
+  // armForRing. No arming happens here: an armed activity left on top behind
+  // the keyguard is RESUMED over it on the next wake (measured A063 19:25:23).
+  private fun registerStopArm() {
+    val app = appContext.reactContext?.applicationContext as? android.app.Application ?: return
+    if (lifecycleCallbacks != null) return
+    val cb = object : android.app.Application.ActivityLifecycleCallbacks {
+      private fun isMain(a: android.app.Activity) = a.javaClass.simpleName == "MainActivity"
+      private fun track(a: android.app.Activity) { if (isMain(a)) mainActivityRef = java.lang.ref.WeakReference(a) }
+      override fun onActivityCreated(a: android.app.Activity, b: android.os.Bundle?) = track(a)
+      override fun onActivityStarted(a: android.app.Activity) = track(a)
+      override fun onActivityResumed(a: android.app.Activity) = track(a)
+      override fun onActivityStopped(a: android.app.Activity) = track(a)
+      override fun onActivityPaused(a: android.app.Activity) {}
+      override fun onActivitySaveInstanceState(a: android.app.Activity, b: android.os.Bundle) {}
+      override fun onActivityDestroyed(a: android.app.Activity) {
+        if (mainActivityRef?.get() === a) mainActivityRef = null
+      }
+    }
+    app.registerActivityLifecycleCallbacks(cb)
+    lifecycleCallbacks = cb
+    appContext.currentActivity?.let { if (it.javaClass.simpleName == "MainActivity") mainActivityRef = java.lang.ref.WeakReference(it) }
+  }
+
+  private fun unregisterStopArm() {
+    val app = appContext.reactContext?.applicationContext as? android.app.Application
+    lifecycleCallbacks?.let { cb -> try { app?.unregisterActivityLifecycleCallbacks(cb) } catch (_: Exception) {} }
+    lifecycleCallbacks = null
+  }
 
   private fun emitLock(locked: Boolean) = sendEvent(LOCK_EVENT, mapOf("locked" to locked))
 
@@ -601,6 +723,9 @@ class ExpoCallUiModule : Module() {
     val action = intent.getStringExtra(EXTRA_CALL_ACTION) ?: return null
     val callId = intent.getStringExtra(EXTRA_CALL_ID) ?: return null
     intent.removeExtra(EXTRA_CALL_ACTION)
+    // Stripping the marker hides this launch from isFreshCallLaunch, so remember
+    // it here for the keyguard backstop (wasRecentCallLaunch).
+    noteCallLaunch(callId)
     appContext.reactContext?.let { NotificationManagerCompat.from(it).cancel(callId.hashCode()) }
     return mapOf(
       "action" to action,
@@ -673,6 +798,91 @@ class ExpoCallUiModule : Module() {
     private val prefsLock = Any()
 
     private fun prefs(ctx: Context) = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    // ---- keyguard-backstop allowances (native, so no JS round-trip race) ----
+    // Longer than the 40s ring window + push latency; bounds a ring whose cancel
+    // never reached us (JS dead, no call_cancel push).
+    private const val RING_LIVE_MAX_MS = 75_000L
+    private const val CALL_LAUNCH_GRACE_MS = 90_000L
+    @Volatile private var lastLaunchCallId: String? = null
+    @Volatile private var lastLaunchAt: Long = 0L
+
+    // The call foreground service is holding an incoming RING for a call that
+    // was not cancelled. Cleared by every cancel/answer path (stop()/start()).
+    fun isRingLive(): Boolean {
+      val id = CallForegroundService.ringingCallId ?: return false
+      if (wasCancelled(id)) return false
+      val since = CallForegroundService.ringingSince
+      return since > 0L && System.currentTimeMillis() - since < RING_LIVE_MAX_MS
+    }
+
+    fun noteCallLaunch(callId: String) {
+      lastLaunchCallId = callId
+      lastLaunchAt = System.currentTimeMillis()
+    }
+
+    // The live MainActivity, if this process has one (null after a kill: the FCM
+    // service then runs in a fresh process with no activity instance).
+    @Volatile var mainActivityRef: java.lang.ref.WeakReference<android.app.Activity>? = null
+    private val mainHandler by lazy { android.os.Handler(android.os.Looper.getMainLooper()) }
+
+    private fun applyOverLock(a: android.app.Activity, on: Boolean) {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+        a.setShowWhenLocked(on)
+        a.setTurnScreenOn(on)
+      } else {
+        @Suppress("DEPRECATION")
+        val flags = WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+          WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+        if (on) a.window.addFlags(flags) else a.window.clearFlags(flags)
+      }
+    }
+
+    // Run on the main thread and WAIT (bounded) — the full-screen intent must
+    // not be posted before WM knows the activity may show over the keyguard.
+    private fun onMainSync(block: () -> Unit) {
+      if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) { block(); return }
+      val latch = java.util.concurrent.CountDownLatch(1)
+      mainHandler.post { try { block() } finally { latch.countDown() } }
+      try { latch.await(400, java.util.concurrent.TimeUnit.MILLISECONDS) } catch (_: InterruptedException) {}
+    }
+
+    // Arm the live MainActivity to show over the keyguard + turn the screen on,
+    // BEFORE the ring's full-screen intent is posted. JS keeps show-when-locked
+    // OFF while idle (so locking drops the app behind the keyguard), and WM
+    // judges the launched activity by that value — JS turning it on only after
+    // it has processed the call was a race the native FCM path could lose.
+    // Returns false when there is no live instance (killed app): the caller then
+    // launches a FRESH activity record, which takes the manifest's
+    // showWhenLocked=true instead of the stale runtime false that system_server
+    // kept for the old record (A063 2026-12-11 18:56:18: restored record paused
+    // "sleep" → no call screen on a locked phone).
+    fun armForRing(): Boolean {
+      val a = mainActivityRef?.get() ?: return false
+      if (a.isFinishing || a.isDestroyed) return false
+      onMainSync { applyOverLock(a, true) }
+      return true
+    }
+
+    fun disarmMain() {
+      val a = mainActivityRef?.get() ?: return
+      if (a.isFinishing || a.isDestroyed) return
+      mainHandler.post { try { applyOverLock(a, false) } catch (_: Exception) {} }
+    }
+
+    fun clearCallLaunch() {
+      lastLaunchCallId = null
+      lastLaunchAt = 0L
+    }
+
+    // A call launch (full-screen / body / Answer) was consumed moments ago and
+    // its call was not cancelled since — the marker is gone, but this resume is
+    // still that launch (or a re-post of the same ring).
+    fun wasRecentCallLaunch(): Boolean {
+      val id = lastLaunchCallId ?: return false
+      if (wasCancelled(id)) return false
+      return System.currentTimeMillis() - lastLaunchAt < CALL_LAUNCH_GRACE_MS
+    }
 
     fun setSessionMarker(ctx: Context, value: String?) {
       val v = value?.trim()
@@ -781,6 +991,7 @@ class ExpoCallUiModule : Module() {
       // notification left an undismissable "Incoming call" behind. Stop the
       // service only when it is ringing THIS call, never a different live one.
       if (CallForegroundService.ringingCallId == callId) CallForegroundService.stop(ctx)
+      if (CallUiBus.module?.isCallActive() != true) disarmMain()
     }
 
     // Calls cancelled in the last CANCEL_MEMORY_MS. A killed callee handles the
@@ -845,7 +1056,13 @@ class ExpoCallUiModule : Module() {
       callerImage: String?, callType: String
     ) {
       if (wasCancelled(callId)) return // caller already hung up — never re-ring a dead call
-      val notification = buildIncomingNotification(ctx, callId, callerId, callerName, callerImage, callType, true)
+      val freshTask = !armForRing()
+      // Backstop: never leave the activity armed after the ring window if no
+      // end/cancel ever reached us (JS dead, no call_cancel push).
+      mainHandler.postDelayed({
+        if (CallUiBus.module?.isCallActive() != true && !isRingLive()) disarmMain()
+      }, RING_LIVE_MAX_MS + 5_000L)
+      val notification = buildIncomingNotification(ctx, callId, callerId, callerName, callerImage, callType, true, freshTask)
       try {
         NotificationManagerCompat.from(ctx).notify(callId.hashCode(), notification)
         postedIncomingIds.add(callId.hashCode())
@@ -859,7 +1076,7 @@ class ExpoCallUiModule : Module() {
       // as a missed call). The service re-posts it under the same id, so this
       // never shows a second banner; if the FGS start is refused, the plain
       // notification above still stands.
-      CallForegroundService.startForIncoming(ctx, callId, callerId, callerName, callerImage, callType, true)
+      CallForegroundService.startForIncoming(ctx, callId, callerId, callerName, callerImage, callType, true, freshTask)
     }
 
     // The CallStyle (green Answer / red Decline) notification + full-screen intent.
@@ -867,8 +1084,13 @@ class ExpoCallUiModule : Module() {
     // exact same banner.
     fun buildIncomingNotification(
       ctx: Context, callId: String, callerId: String?, callerName: String,
-      callerImage: String?, callType: String, withFullScreen: Boolean = true
+      callerImage: String?, callType: String, withFullScreen: Boolean = true,
+      freshTask: Boolean = false
     ): android.app.Notification {
+      // freshTask: no live activity (killed app) → launch a NEW activity record
+      // (see armForRing). Separate request codes so the alive-app variant of the
+      // same call keeps its own, non-clearing PendingIntents.
+      val rc = if (freshTask) "fresh" else ""
       val isVideo = callType == "video"
       ensureChannel(ctx)
 
@@ -880,8 +1102,8 @@ class ExpoCallUiModule : Module() {
       // background-activity-start limits, which is why the Answer button used to
       // not open the app.)
       val answerIntent = PendingIntent.getActivity(
-        ctx, (callId + "answer").hashCode(),
-        launchIntent(ctx, "accept", callId, callerId, callerName, callerImage, callType),
+        ctx, (callId + "answer" + rc).hashCode(),
+        launchIntent(ctx, "accept", callId, callerId, callerName, callerImage, callType, freshTask),
         pendingFlags()
       )
       // Decline does NOT open the app — just dismiss + reject (best-effort).
@@ -891,8 +1113,8 @@ class ExpoCallUiModule : Module() {
         pendingFlags()
       )
       val fullScreenIntent = PendingIntent.getActivity(
-        ctx, (callId + "fsi").hashCode(),
-        launchIntent(ctx, "incoming", callId, callerId, callerName, callerImage, callType),
+        ctx, (callId + "fsi" + rc).hashCode(),
+        launchIntent(ctx, "incoming", callId, callerId, callerName, callerImage, callType, freshTask),
         pendingFlags()
       )
 
@@ -905,6 +1127,10 @@ class ExpoCallUiModule : Module() {
         .setContentText(if (isVideo) "Incoming video call" else "Incoming voice call")
         .setCategory(NotificationCompat.CATEGORY_CALL)
         .setPriority(NotificationCompat.PRIORITY_MAX)
+        // Caller name + Answer / Decline on the LOCK SCREEN (WhatsApp parity).
+        // Default is PRIVATE, and with "hide sensitive content" (the default on
+        // many phones, e.g. A063) the locked user saw only a bare app card.
+        .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
         .setOngoing(true)
         .setAutoCancel(false)
         // Hard cap on ringing: a push delivered late (Doze / offline backlog) is
@@ -924,6 +1150,8 @@ class ExpoCallUiModule : Module() {
             .setIsVideo(isVideo)
         )
 
+      // No sound here: the channel is silent and CallForegroundService rings
+      // (looping, until answer / decline / cancel / timeout).
       return builder.build()
     }
 
@@ -931,25 +1159,17 @@ class ExpoCallUiModule : Module() {
       if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
       val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
       if (nm.getNotificationChannel(CHANNEL_ID) != null) return
+      try { nm.deleteNotificationChannel(OLD_CHANNEL_ID) } catch (_: Exception) {}
       val channel = NotificationChannel(CHANNEL_ID, "Incoming Calls", NotificationManager.IMPORTANCE_HIGH).apply {
         description = "Full-screen incoming voice and video calls"
         setShowBadge(false)
-        enableVibration(true)
-        vibrationPattern = longArrayOf(0, 900, 700, 900)
+        // Silent + no vibration: the ring service plays both, for as long as
+        // the call rings (see CallForegroundService.startRinger).
+        enableVibration(false)
+        setSound(null, null)
         lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC
-        // Ring like a real phone call (APP-13): a ringtone-class sound played with
-        // the ringtone usage so it's loud + loops on the call notification, and
-        // bypass Do-Not-Disturb so an incoming call still rings in DND (WhatsApp
-        // parity). The notifee fallback channel already sets these.
+        // Still allowed to show (heads-up / full-screen) in Do-Not-Disturb.
         setBypassDnd(true)
-        val ringtone = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
-        if (ringtone != null) {
-          val attrs = AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
-            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-            .build()
-          setSound(ringtone, attrs)
-        }
       }
       nm.createNotificationChannel(channel)
     }
@@ -970,11 +1190,12 @@ class ExpoCallUiModule : Module() {
     // read back by getInitialCallAction() once JS boots.
     fun launchIntent(
       ctx: Context, action: String, callId: String, callerId: String?,
-      name: String, image: String?, type: String
+      name: String, image: String?, type: String, freshTask: Boolean = false
     ): Intent {
       val launch = ctx.packageManager.getLaunchIntentForPackage(ctx.packageName) ?: Intent()
       return launch.apply {
         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        if (freshTask) addFlags(Intent.FLAG_ACTIVITY_CLEAR_TASK)
         putExtra(EXTRA_CALL_ACTION, action)
         putExtra(EXTRA_CALL_ID, callId)
         putExtra(EXTRA_CALLER_ID, callerId)

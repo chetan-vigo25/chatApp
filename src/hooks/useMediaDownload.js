@@ -52,7 +52,7 @@ export default function useMediaDownload(mediaId) {
       } else if (rowStatus === 'pending') {
         setStatus('queued');
         setProgress(Number(queueItem?.progress || 0));
-      } else if (rowStatus === 'failed') {
+      } else if (rowStatus === 'failed' || rowStatus === 'unavailable') {
         setStatus('failed');
         setProgress(0);
       }
@@ -78,7 +78,7 @@ export default function useMediaDownload(mediaId) {
         setProgress(100);
         setLocalPath(event.localPath || null);
       }
-      if (event.type === 'failed') {
+      if (event.type === 'failed' || event.type === 'unavailable') {
         setStatus('failed');
         setError(event.error || 'download failed');
       }

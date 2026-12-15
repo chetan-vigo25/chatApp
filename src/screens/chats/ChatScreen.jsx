@@ -66,6 +66,7 @@ import { useReanimatedKeyboardAnimation } from 'react-native-keyboard-controller
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import mediaDownloadManager, { MEDIA_DOWNLOAD_STATUS } from '../../services/MediaDownloadManager';
 import localStorageService from '../../services/LocalStorageService';
+import mediaService from '../../services/MediaService';
 import { isRebasableAppPath } from '../../utils/mediaLocalPaths';
 import { mediaDownloadSigned, toSecureMediaUri, mediaResolve, saveAssetToAlbum } from '../../utils/mediaService';
 import ReportBottomSheet from '../../components/ReportBottomSheet';
@@ -79,6 +80,7 @@ import MessageTicks, { TICK_SIZE } from '../../components/MessageTicks';
 import StatusReplyPreview from '../../components/StatusReplyPreview';
 import StatusUnavailableModal from '../../components/StatusUnavailableModal';
 import { showMediaUnavailable, subscribeMediaUnavailable } from '../../utils/mediaUnavailableBus';
+import { isServerMediaId, unavailableReasonText } from '../../utils/mediaRef';
 import { isInWhatsappMediaFolder, whatsappMediaFileExists } from '../../utils/whatsappMediaFolders';
 import { AppState as RNAppState } from 'react-native';
 import { statusServices } from '../../Redux/Services/Status/Status.Services';
@@ -119,6 +121,7 @@ import TranslatingBubble from "../../components/TranslatingBubble";
 import { renderSystemMessage } from '../../utils/systemMessage';
 import AppSearchBar from '../../components/AppSearchBar';
 import { loadChatDrafts, getChatDraft, setChatDraft } from '../../services/chatDraftStore';
+import { audioPlaybackStore, VoiceNoteLive } from './audioPlaybackStore';
 
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
 // MAX_MEDIA_BUBBLE_WIDTH / bubble width cap are derived from the CURRENT window
@@ -1351,6 +1354,55 @@ const retryStyles = StyleSheet.create({
   },
 });
 
+// Receiver "File unavailable" state (server-confirmed: SQLite V18
+// media_status = 'unavailable'). Replaces the download button — there is
+// nothing to download — and names the reason.
+const unavailableStyles = StyleSheet.create({
+  overlay: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    top: 0,
+    bottom: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 12,
+    backgroundColor: 'rgba(0,0,0,0.35)',
+  },
+  disc: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    backgroundColor: 'rgba(0,0,0,0.55)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  card: {
+    marginTop: 6,
+    backgroundColor: 'rgba(0,0,0,0.6)',
+    borderRadius: 10,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    alignItems: 'center',
+  },
+  title: {
+    color: '#fff',
+    fontSize: 12,
+    fontFamily: 'Roboto-Medium',
+  },
+  reason: {
+    color: 'rgba(255,255,255,0.85)',
+    fontSize: 10,
+    marginTop: 2,
+    textAlign: 'center',
+  },
+  fileLine: {
+    fontSize: 11,
+    marginTop: 3,
+    color: '#D97706',
+  },
+});
+
 const chatMenuStyles = StyleSheet.create({
   // Popover container — fills the screen so taps outside dismiss
   // Tap-catcher + scrim (its colour is theme-dependent, applied at the call
@@ -1503,8 +1555,10 @@ export default function ChatScreen({ navigation, route }) {
   // Media that can't be opened/fetched (file deleted from the device and the
   // server copy can't be downloaded, or the download failed) → one
   // "Couldn't download" dialog. Raised from anywhere via utils/mediaUnavailableBus.
+  // Holds the raise info (or false). A server-confirmed reason
+  // (info.unavailableReason) shows "File unavailable" + the reason line.
   const [mediaUnavailable, setMediaUnavailable] = useState(false);
-  useEffect(() => subscribeMediaUnavailable(() => setMediaUnavailable(true)), []);
+  useEffect(() => subscribeMediaUnavailable((info) => setMediaUnavailable(info || {})), []);
 
   // Media the USER deleted from the device/gallery (WhatsApp behaviour): the
   // bubble falls back to the blurred "download" state, and tapping download
@@ -1523,6 +1577,18 @@ export default function ChatScreen({ navigation, route }) {
       if (list.every((k) => prev[k])) return prev;
       const next = { ...prev };
       list.forEach((k) => { next[k] = Date.now(); });
+      AsyncStorage.setItem(GONE_MEDIA_KEY, JSON.stringify(next)).catch(() => {});
+      return next;
+    });
+  }, []);
+  // The file is back on this device (re-downloaded) → un-blur the bubble.
+  const unmarkMediaGone = useCallback((keys) => {
+    const list = (keys || []).filter(Boolean);
+    if (!list.length) return;
+    setGoneMedia((prev) => {
+      if (!list.some((k) => prev[k])) return prev;
+      const next = { ...prev };
+      list.forEach((k) => { delete next[k]; });
       AsyncStorage.setItem(GONE_MEDIA_KEY, JSON.stringify(next)).catch(() => {});
       return next;
     });
@@ -1785,7 +1851,8 @@ export default function ChatScreen({ navigation, route }) {
   const recBarAnim = useRef(new Animated.Value(0)).current;
   const recWaveAnims = useRef(Array.from({ length: 28 }, () => new Animated.Value(0.3))).current;
   const [playingAudioId, setPlayingAudioId] = useState(null);
-  const [audioPlaybackStatus, setAudioPlaybackStatus] = useState({});
+  // Playback ticks live in audioPlaybackStore (not state) — see that file.
+  const setAudioPlaybackStatus = audioPlaybackStore.set;
   const audioSoundRef = useRef(null);
   const previousTopMessageRef = useRef(null);
   const lastAutoScrollIdRef = useRef(null);
@@ -2431,6 +2498,9 @@ export default function ChatScreen({ navigation, route }) {
     replyTarget, startReply, cancelReply,
     toggleReaction, removeReaction, fetchReactionList,
   } = useChatLogic({ navigation, route });
+  // Latest handleDownloadMedia for memoized callbacks (voice-note playback).
+  const handleDownloadMediaRef = useRef(handleDownloadMedia);
+  handleDownloadMediaRef.current = handleDownloadMedia;
 
   // A downloaded file in the shared WhatsApp-style folder that no longer exists
   // was deleted from the gallery → mark it gone (blurred bubble). Checked when
@@ -2483,6 +2553,35 @@ export default function ChatScreen({ navigation, route }) {
     })();
   };
   useEffect(() => { scanGoneMediaRef.current?.(); }, [messages]);
+
+  // A media marked gone that has since been downloaded again (tap, viewer, or
+  // the automatic retry on reconnect) → un-blur it, once its file is verified.
+  useEffect(() => {
+    const goneKeys = Object.keys(goneMedia || {});
+    if (!goneKeys.length) return;
+    const candidates = [];
+    (messages || []).forEach((m) => {
+      const keys = goneKeysFor(m);
+      const markedAt = Math.max(0, ...keys.map((k) => Number(goneMedia[k] || 0)));
+      if (!markedAt) return;
+      const st = resolveMediaState(m);
+      if (st?.status === MEDIA_DOWNLOAD_STATUS.DOWNLOADED && st?.localPath
+        && Number(st?.updatedAt || 0) > markedAt) {
+        candidates.push({ keys, path: st.localPath });
+      }
+    });
+    if (!candidates.length) return;
+    let cancelled = false;
+    (async () => {
+      const back = [];
+      for (const c of candidates) {
+        if (await verifyFileExists(c.path)) back.push(...c.keys);
+      }
+      if (!cancelled && back.length) unmarkMediaGone(back);
+    })().catch(() => {});
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mediaDownloadStates, goneMedia, messages]);
 
   // Check the stored files behind the visible media bubbles (see mediaPathCheck): a stale path
   // from an old iOS app container is re-based and healed in place; a file that is really gone
@@ -3232,6 +3331,8 @@ export default function ChatScreen({ navigation, route }) {
     albumItems: null,
     albumIndex: 0,
   });
+  const localMediaViewerRef = useRef(localMediaViewer);
+  localMediaViewerRef.current = localMediaViewer;
   const albumPagerRef = useRef(null);
   // Fullscreen video playback state for the Android custom control bar (see
   // VideoViewerControls). iOS uses native controls, so this stays idle there.
@@ -3637,6 +3738,40 @@ export default function ChatScreen({ navigation, route }) {
       setPlayingAudioId(msgKey);
     } catch (err) {
       console.error('Audio playback error:', err);
+      // Streaming the stored link failed — usually an expired presigned URL
+      // (they live ~1h). Download it instead (that path asks the server for a
+      // fresh link) and play the local copy. handleDownloadMedia raises the
+      // "Couldn't download" dialog itself only when the server can't serve it.
+      if (!isSender && /^https?:\/\//i.test(String(uri || ''))) {
+        try {
+          const local = await handleDownloadMediaRef.current?.(msg);
+          if (local) {
+            const playable = await ensureIosPlayableAudio(local, msg);
+            const { sound } = await Audio.Sound.createAsync(
+              { uri: playable },
+              { shouldPlay: true, progressUpdateIntervalMillis: 60 },
+              (status) => {
+                if (status.isLoaded) {
+                  setAudioPlaybackStatus({
+                    isPlaying: status.isPlaying,
+                    positionMillis: status.positionMillis || 0,
+                    durationMillis: status.durationMillis || 0,
+                    didJustFinish: status.didJustFinish,
+                  });
+                  if (status.didJustFinish) setPlayingAudioId(null);
+                }
+              }
+            );
+            audioSoundRef.current = sound;
+            setPlayingAudioId(msgKey);
+            return;
+          }
+        } catch (retryErr) {
+          console.warn('Audio download-then-play failed:', retryErr?.message || retryErr);
+        }
+        setPlayingAudioId(null);
+        return;
+      }
       showMediaUnavailable({ reason: 'audio-play-failed' });
       setPlayingAudioId(null);
     }
@@ -3881,16 +4016,22 @@ export default function ChatScreen({ navigation, route }) {
   const handleDownloadWithPersistence = async (msg) => {
     try {
       // Deleted from the device/gallery → WhatsApp's "Couldn't download" dialog, never a
-      // silent re-download (product rule). A stale iOS container path is NOT "gone": it is
-      // re-based by verifyMediaPaths before it can be marked.
+      // silent re-download (PRODUCT RULE, user-confirmed twice — do not "retry the server
+      // copy" here). A stale iOS container path is NOT "gone": it is re-based by
+      // verifyMediaPaths / openMediaViewer before it can be marked.
+      // Server said the file can never be served (SQLite V18): its reason wins over
+      // the device-deleted wording, matching the "File unavailable" overlay. Neither
+      // path ever re-downloads.
+      if (String(msg?.mediaStatus || '') === 'unavailable') {
+        showMediaUnavailable({ reason: 'server-unavailable', unavailableReason: msg?.mediaUnavailableReason || null });
+        return null;
+      }
       if (isMediaGone(msg)) {
         showMediaUnavailable({ reason: 'deleted-from-device' });
         return null;
       }
-      if (!isConnected) {
-        Alert.alert('Offline', 'Connect to the internet to download this media.');
-        return;
-      }
+      // Offline: no blocking alert — the download waits for the network and
+      // starts by itself when it's back (ring keeps spinning, like WhatsApp).
 
       // First check if already downloaded
       const existingUri = resolveDownloadedUri(msg);
@@ -3929,7 +4070,7 @@ export default function ChatScreen({ navigation, route }) {
       const localUri = await handleDownloadMedia(msg);
 
       const downloadedUri = localUri || resolveDownloadedUri(msg);
-      
+
       if (downloadedUri) {
         console.log('✅ Media downloaded and persisted:', downloadedUri);
         Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
@@ -3960,15 +4101,24 @@ export default function ChatScreen({ navigation, route }) {
         showMediaViewerNow(msg, target, type, album);
         return;
       }
-      // The saved file is gone — the user deleted it from the device/gallery.
-      // WhatsApp: the bubble goes back to its blurred "download" state and the
-      // media can't be re-downloaded ("ask that it be resent"). Album pages
-      // still fall back to their own server copy.
+      // Same file under a new iOS app-container path (changes on every app
+      // update) — re-base before ever treating it as deleted.
+      try {
+        const rebased = await localStorageService.resolveExistingPath(target);
+        if (rebased) {
+          showMediaViewerNow(msg, rebased, type, album);
+          return;
+        }
+      } catch { /* fall through */ }
+      // The saved file is gone. Album pages fall back to their own server copy.
       const albumItem = album?.items?.[album.index || 0]?.item;
       if (albumItem && isRemoteUri(albumItem.mediaUrl)) {
         showMediaViewerNow(msg, albumItem.mediaUrl, type, album);
         return;
       }
+      // The user deleted it from the device/gallery. WhatsApp: the bubble goes
+      // back to its blurred "download" state and the media can't be
+      // re-downloaded ("ask that it be resent") — never a silent re-download.
       markMediaGone(goneKeysFor(msg));
       showMediaUnavailable({ reason: 'deleted-from-device' });
     })();
@@ -4050,6 +4200,48 @@ export default function ChatScreen({ navigation, route }) {
         if (!prev.visible || !prev.albumItems) return prev;
         const items = prev.albumItems.map((pg, i) => (i === index ? { ...pg, uri: pg.fallbackUri } : pg));
         return { ...prev, albumItems: items, uri: prev.albumIndex === index ? page.fallbackUri : prev.uri };
+      });
+      return;
+    }
+    // The page's stored link failed (typically an expired presigned URL).
+    // Download it once — that path asks the server for a fresh link — and
+    // show the local copy. Only if that fails too: "Couldn't download".
+    const it = page?.item || {};
+    const rawId = it?.mediaId;
+    const mid = rawId && typeof rawId === 'object' ? String(rawId.$oid || rawId._id || rawId.id || '') : String(rawId || '');
+    if (page && !page.healTried && mid) {
+      setLocalMediaViewer((prev) => {
+        if (!prev.visible || !prev.albumItems) return prev;
+        const items = prev.albumItems.map((pg, i) => (i === index ? { ...pg, healTried: true } : pg));
+        return { ...prev, albumItems: items };
+      });
+      const parent = localMediaViewer.message || {};
+      mediaService.downloadToLocal({
+        mediaId: mid,
+        chatId: parent.chatId || chatData?.chatId || chatData?._id || null,
+        messageType: it?.fileCategory || page.type || 'image',
+        filename: it?.mediaMeta?.fileName || mid,
+        mediaUrl: it?.mediaUrl || null,
+        messageId: parent.serverMessageId || parent.id || parent.messageId || null,
+        groupId: parent.groupId || null,
+        expectedSize: Number(it?.mediaMeta?.fileSize || 0) || null,
+        expectedHash: it?.mediaMeta?.contentHash || null,
+      }).then(async (localPath) => {
+        if (!localPath) throw new Error('no file');
+        try {
+          await localStorageService.upsertMediaFile({ mediaId: mid, id: mid, chatId: parent.chatId || chatData?.chatId || chatData?._id || null, localPath, messageType: it?.fileCategory || page.type || 'image' });
+        } catch { /* viewer can still show it */ }
+        setLocalMediaViewer((prev) => {
+          if (!prev.visible || !prev.albumItems) return prev;
+          const items = prev.albumItems.map((pg, i) => (i === index
+            ? { ...pg, uri: localPath, item: { ...(pg.item || {}), localUri: localPath } }
+            : pg));
+          return { ...prev, albumItems: items, uri: prev.albumIndex === index ? localPath : prev.uri };
+        });
+      }).catch(() => {
+        // Close only if the user is still on the broken page.
+        const cur = localMediaViewerRef.current;
+        if (cur?.visible && cur?.albumIndex === index) failViewerMedia();
       });
       return;
     }
@@ -5925,6 +6117,22 @@ export default function ChatScreen({ navigation, route }) {
     const isDownloadPaused = status === MEDIA_DOWNLOAD_STATUS.PAUSED;
     const isFailed = status === MEDIA_DOWNLOAD_STATUS.FAILED;
 
+    if (String(msg?.mediaStatus || '') === 'unavailable') {
+      return (
+        <View style={unavailableStyles.overlay} pointerEvents="none">
+          <View style={unavailableStyles.disc}>
+            <Ionicons name="alert-circle-outline" size={22} color="#fff" />
+          </View>
+          <View style={unavailableStyles.card}>
+            <Text style={unavailableStyles.title}>File unavailable</Text>
+            <Text style={unavailableStyles.reason} numberOfLines={2}>
+              {unavailableReasonText(msg?.mediaUnavailableReason)}
+            </Text>
+          </View>
+        </View>
+      );
+    }
+
     return (
       <View style={{ position: 'absolute', left: 0, right: 0, top: 0, bottom: 0, alignItems: 'center', justifyContent: 'center' }}>
         {/* WhatsApp-style download button */}
@@ -6128,7 +6336,8 @@ export default function ChatScreen({ navigation, route }) {
             openMediaViewer(msg, downloadedUri || imageSource, 'image');
             return;
           }
-          if (!isConnected) return;
+          // Offline: start anyway — the download waits for the network and
+          // resumes by itself (a silent no-op tap looked like a broken button).
           handleDownloadWithPersistence(msg);
         }}
         onLongPress={() => openMessageActionsFor(msg)}
@@ -6183,7 +6392,7 @@ export default function ChatScreen({ navigation, route }) {
               <View style={retryStyles.disc}>
                 <Ionicons name="refresh" size={22} color="#fff" />
               </View>
-              <Text style={retryStyles.label}>Retry</Text>
+              <Text style={retryStyles.label}>{msg.status === 'failed' ? 'Failed • Tap to retry' : 'Retry'}</Text>
             </TouchableOpacity>
           </View>
         )}
@@ -6219,7 +6428,8 @@ export default function ChatScreen({ navigation, route }) {
             openMediaViewer(msg, downloadedUri || msg.mediaUrl || msg.previewUrl, 'video');
             return;
           }
-          if (!isConnected) return;
+          // Offline: start anyway — the download waits for the network and
+          // resumes by itself (a silent no-op tap looked like a broken button).
           handleDownloadWithPersistence(msg);
         }}
         onLongPress={() => openMessageActionsFor(msg)}
@@ -6274,7 +6484,7 @@ export default function ChatScreen({ navigation, route }) {
                 <View style={retryStyles.disc}>
                   <Ionicons name="refresh" size={22} color="#fff" />
                 </View>
-                <Text style={retryStyles.label}>Retry</Text>
+                <Text style={retryStyles.label}>{msg.status === 'failed' ? 'Failed • Tap to retry' : 'Retry'}</Text>
               </TouchableOpacity>
             ) : (
               <View style={{ backgroundColor: 'rgba(0,0,0,0.5)', width: 52, height: 52, borderRadius: 26, alignItems: 'center', justifyContent: 'center' }}>
@@ -6291,6 +6501,16 @@ export default function ChatScreen({ navigation, route }) {
   };
 
   const renderAudioMessage = (msg, isMyMessage, progress, downloadState) => {
+    const msgKey = msg?.serverMessageId || msg?.id || msg?.tempId;
+    const isThisPlaying = playingAudioId === msgKey;
+    return (
+      <VoiceNoteLive active={isThisPlaying}>
+        {(audioPlaybackStatus) => renderAudioMessageBody(msg, isMyMessage, progress, downloadState, audioPlaybackStatus)}
+      </VoiceNoteLive>
+    );
+  };
+
+  const renderAudioMessageBody = (msg, isMyMessage, progress, downloadState, audioPlaybackStatus) => {
     const dlStatus = normalizeDownloadStatus(downloadState?.status);
     const downloaded = isMediaDownloaded(msg);
     const sendingProgress = resolveUploadProgress(msg);
@@ -6354,8 +6574,7 @@ export default function ChatScreen({ navigation, route }) {
         return;
       }
       if (isDownloading) return;
-      if (!isConnected) return;
-      // Also the tap-to-retry path for FAILED downloads (re-enqueues).
+      // Offline taps queue too (waits for the network). Also the tap-to-retry path for FAILED downloads (re-enqueues).
       handleDownloadWithPersistence(msg);
     };
 
@@ -6563,9 +6782,18 @@ export default function ChatScreen({ navigation, route }) {
             </View>
           )}
 
+          {!isMyMessage && !downloaded && String(msg?.mediaStatus || '') === 'unavailable' ? (
+            <Text style={unavailableStyles.fileLine} numberOfLines={2}>
+              {`File unavailable • ${unavailableReasonText(msg?.mediaUnavailableReason)}`}
+            </Text>
+          ) : (
           <Text style={{ color: metaColor, fontSize: 11, marginTop: 3 }} numberOfLines={1}>
             {msg.status === 'sending'
-              ? (isUploadPausedFor(msg) ? 'Upload paused' : 'Uploading…')
+              ? (isUploadPausedFor(msg)
+                ? 'Upload paused'
+                // A real server mediaId means the bytes are already there (a
+                // forward, or an upload awaiting its ack) — nothing is uploading.
+                : (isServerMediaId(msg?.mediaId) ? 'Sending…' : 'Uploading…'))
               : msg.status === 'failed'
                 ? 'Failed • Tap to retry'
                 : msg.status === 'cancelled'
@@ -6582,6 +6810,7 @@ export default function ChatScreen({ navigation, route }) {
                           ? `${mediaInfo.sizeLabel}${extLabel ? ` • ${extLabel}` : ''} • Tap to open`
                           : `${mediaInfo.sizeLabel}${extLabel ? ` • ${extLabel}` : ''} • Tap to download`}
           </Text>
+          )}
           {!isConnected && !downloaded && !isMyMessage && (
             <Text style={{ color: '#D97706', fontSize: 10, marginTop: 2 }}>Offline</Text>
           )}
@@ -7685,13 +7914,30 @@ export default function ChatScreen({ navigation, route }) {
                   onResumeUpload={() => resumeMediaUpload(msg)}
                   onCancelUpload={() => cancelMediaUpload(msg)}
                   onRetryUpload={() => resendMessage(msg)}
-                  onPressItem={(item, index) => {
+                  onPressItem={async (item, index) => {
                     if (item?.uploadStatus === 'uploading' || item?.uploadStatus === 'pending') return;
                     const uri = item?.localUri || item?.mediaUrl || item?.mediaThumbnailUrl;
                     if (!uri) return;
+                    // Received albums never write the downloaded path back into
+                    // mediaItems — only the tile knows it. Look every item up in
+                    // the download records so swiped-to pages open the LOCAL
+                    // file instead of a stored link that expires after ~1h.
+                    let downloadedById = {};
+                    try { downloadedById = (await localStorageService.getAllMediaCache()) || {}; } catch { /* remote fallback */ }
+                    const albumItemsWithLocal = await Promise.all((msg.mediaItems || []).map(async (it, i) => {
+                      if (i === index && item?.localUri) return { ...it, localUri: item.localUri };
+                      if (it?.localUri) return it;
+                      const rawId = it?.mediaId;
+                      const mid = rawId && typeof rawId === 'object' ? String(rawId.$oid || rawId._id || rawId.id || '') : String(rawId || '');
+                      const stored = mid ? downloadedById[mid]?.localPath : null;
+                      if (!stored) return it;
+                      let live = null;
+                      try { live = await localStorageService.resolveExistingPath(stored); } catch { /* */ }
+                      return live ? { ...it, localUri: live } : it;
+                    }));
                     // Build swipeable pages from EVERY visual album item (the
                     // viewer pages left/right through the whole album).
-                    const pages = (msg.mediaItems || [])
+                    const pages = albumItemsWithLocal
                       .map((it, i) => ({
                         uri: it?.localUri || it?.mediaUrl || null,
                         type: it?.fileCategory === 'video' ? 'video' : 'image',
@@ -7850,9 +8096,9 @@ export default function ChatScreen({ navigation, route }) {
   const rowLiveSig = (msg) => {
     const st = resolveMediaState(msg) || {};
     const msgKey = msg?.serverMessageId || msg?.id || msg?.tempId;
-    const audio = playingAudioId && playingAudioId === msgKey
-      ? `${audioPlaybackStatus?.isPlaying ? 1 : 0}:${audioPlaybackStatus?.durationMillis || 0}:${audioPlaybackStatus?.positionMillis || 0}`
-      : '';
+    // Only WHICH note plays is row input; its ticking position re-renders the
+    // bubble alone through VoiceNoteLive.
+    const audio = playingAudioId && playingAudioId === msgKey ? 'playing' : '';
     return `${resolveMediaProgress(msg)}|${resolveUploadProgress(msg)}|${st.status || ''}|${st.progress || 0}|${st.localPath || ''}|${st.error || ''}|${audio}`;
   };
 
@@ -7870,7 +8116,7 @@ export default function ChatScreen({ navigation, route }) {
         lineCount={richMessageLineCounts[getMessageKey(item)] || 0}
       />
     );
-  }, [renderChatsItemBody, rowExtra, rowCtx, richMessageLineCounts, downloadProgress, uploadProgress, mediaDownloadStates, playingAudioId, audioPlaybackStatus]);
+  }, [renderChatsItemBody, rowExtra, rowCtx, richMessageLineCounts, downloadProgress, uploadProgress, mediaDownloadStates, playingAudioId]);
 
   // Typing indicator
   const renderTypingIndicator = () => {
@@ -9986,10 +10232,14 @@ export default function ChatScreen({ navigation, route }) {
         onOpenSystemPicker={handleSheetOpenSystemPicker}
       />
       <StatusUnavailableModal
-        visible={mediaUnavailable}
+        visible={Boolean(mediaUnavailable)}
         onClose={() => setMediaUnavailable(false)}
-        title="Couldn't download"
-        message="Can't download. Please ask that it be resent to you."
+        title={mediaUnavailable?.reason === 'server-unavailable'
+          ? 'File unavailable'
+          : "Couldn't download"}
+        message={mediaUnavailable?.reason === 'server-unavailable'
+          ? `${unavailableReasonText(mediaUnavailable?.unavailableReason)}. Please ask that it be resent to you.`
+          : "Can't download. Please ask that it be resent to you."}
         theme={theme}
         isDarkMode={isDarkMode}
       />

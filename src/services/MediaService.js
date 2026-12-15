@@ -1,13 +1,14 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as FileSystem from 'expo-file-system/legacy';
 import * as MediaLibrary from 'expo-media-library';
-import { Platform } from 'react-native';
+import { DeviceEventEmitter, Platform } from 'react-native';
 import { BACKEND_URL } from '@env';
 import { apiCall } from '../Config/Https';
 import localStorageService from './LocalStorageService';
 import { toSecureMediaUri, mediaResolve, saveAssetToAlbum } from '../utils/mediaService';
 import { computeFileSha256 } from '../utils/fileHash';
 import { getAccessToken } from './secureTokenStore';
+import { makeMediaUnavailableError, unavailableReasonFromBody, normaliseUnavailableReason, redactUrls } from '../utils/mediaRef';
 
 const API_PREFIX = 'user/media';
 
@@ -58,6 +59,74 @@ export const isDownloadPausedError = (err) =>
 export const isDownloadCancelledError = (err) =>
   /download cancelled/i.test(String(err?.message || err || ''));
 
+// A stalled transfer (no bytes for STALL_TIMEOUT_MS) is a NETWORK failure —
+// retryable, never "media unavailable". The message deliberately contains
+// "network" so every offline-like classifier (DownloadQueue, chat UI) treats it
+// as transient.
+export const DOWNLOAD_STALLED_MESSAGE = 'download stalled (network interrupted)';
+const STALL_TIMEOUT_MS = 30 * 1000;
+const STALL_CHECK_MS = 5 * 1000;
+const QUEUE_PROGRESS_WRITE_MS = 1000;
+
+// The server genuinely can't give us this file (deleted / expired / no link,
+// still refused after a fresh URL from user/media/resolve). Everything else —
+// network drops, timeouts, stalls, 5xx, a bad hash — is transient: the bubble
+// keeps its retry icon and the download auto-retries. Only these errors may
+// show the "Couldn't download — ask to resend" dialog (WhatsApp behaviour).
+export const isMediaUnavailableError = (err) => {
+  const msg = String(err?.message || err || '');
+  if (/storage full/i.test(msg)) return false;
+  if (err?.isMediaUnavailable) return true;
+  return /HTTP (400|401|403|404|410)\b|Download URL not available|media unavailable/i.test(msg);
+};
+
+// The server said this file can never be served (typed errorCode from
+// /download|/blob, or /resolve `unavailable`). Persist it on the message row
+// (SQLite V18 media_status) so the bubble shows "File unavailable" + reason
+// across restarts, park the download-queue row so nothing auto-retries it,
+// and tell any open thread. Returns the typed error to throw.
+const markServerUnavailable = async ({ mediaId, messageId, reason }) => {
+  const key = normaliseUnavailableReason(reason);
+  let rows = [];
+  try {
+    const ChatDatabase = require('./ChatDatabase').default;
+    rows = await ChatDatabase.setMediaAvailability({
+      mediaId, messageIds: messageId ? [messageId] : [], status: 'unavailable', reason: key,
+    });
+  } catch { /* the thrown error still drives the UI */ }
+  try {
+    await localStorageService.updateDownloadQueue(mediaId, {
+      status: 'unavailable', progress: 0, error: `media unavailable (${key || 'unknown'})`,
+    });
+  } catch { /* best-effort */ }
+  try {
+    DeviceEventEmitter.emit('chat:media:availability', {
+      mediaId: mediaId ? String(mediaId) : null,
+      messageId: messageId ? String(messageId) : null,
+      rowIds: rows.map((r) => r.id),
+      chatIds: [...new Set(rows.map((r) => r.chatId).filter(Boolean))],
+      status: 'unavailable',
+      reason: key,
+    });
+    // Open threads re-read SQLite (existing realtime path) → the bubble
+    // switches to "File unavailable" without a reopen.
+    [...new Set(rows.map((r) => r.chatId).filter(Boolean))].forEach((chatId) => {
+      DeviceEventEmitter.emit('chat:thread:update', { chatId });
+    });
+  } catch { /* best-effort */ }
+  console.log('[MEDIA:DOWNLOAD:UNAVAILABLE]', { mediaId, reason: key });
+  return makeMediaUnavailableError(key);
+};
+
+// iOS: createDownloadResumable defaults to a BACKGROUND URLSession, which never
+// fails when the connection drops — it silently waits (up to days), so the ring
+// spun forever and every re-tap returned the same stuck promise. A FOREGROUND
+// session fails fast on a dead link (request timeout) and is retried by us.
+const DOWNLOAD_SESSION_OPTIONS =
+  Platform.OS === 'ios' && FileSystem.FileSystemSessionType
+    ? { sessionType: FileSystem.FileSystemSessionType.FOREGROUND }
+    : {};
+
 class MediaService {
   activeUploads = new Map();
   activeDownloads = new Map();
@@ -65,6 +134,13 @@ class MediaService {
   // task is in flight so downloadToLocal can tell an intentional stop apart
   // from a network failure.
   downloadStopRequests = new Map();
+  // mediaId -> { promise, listeners } — one downloadToLocal per media at a
+  // time. The single-media manager and the DownloadQueue (album tiles + boot /
+  // reconnect resume) share the same queue rows, so both could start the SAME
+  // file concurrently: two native writers into one destination (corrupt file /
+  // hash mismatch) and activeDownloads overwritten so pause hit the wrong task.
+  // A second caller now joins the in-flight promise and gets its progress too.
+  inflightLocal = new Map();
 
   async _readPausedDownloadMap() {
     try {
@@ -119,7 +195,25 @@ class MediaService {
   }
 
   isDownloadInFlight(mediaId) {
-    return this.activeDownloads.has(String(mediaId));
+    return this.activeDownloads.has(String(mediaId)) || this.inflightLocal.has(String(mediaId));
+  }
+
+  // Ownership registry: MediaDownloadManager claims a media for its whole run
+  // (including backoff and offline waits, when nothing is in flight here), so
+  // DownloadQueue's resume paths leave it alone and never write the pre-move
+  // private path over the manager's final record.
+  ownedDownloads = new Set();
+
+  claimDownload(mediaId) {
+    if (mediaId != null) this.ownedDownloads.add(String(mediaId));
+  }
+
+  releaseDownload(mediaId) {
+    if (mediaId != null) this.ownedDownloads.delete(String(mediaId));
+  }
+
+  isDownloadOwned(mediaId) {
+    return mediaId != null && this.ownedDownloads.has(String(mediaId));
   }
 
   /**
@@ -245,7 +339,7 @@ class MediaService {
     console.log('=== MEDIA DOWNLOAD REQUEST ===', JSON.stringify(payload));
     // Silent mode — don't show toast on 404, direct URL fallback handles it
     const result = await apiCall('POST', `${API_PREFIX}/download`, payload, { silent: true });
-    console.log('=== MEDIA DOWNLOAD RESPONSE ===', JSON.stringify(result));
+    console.log('=== MEDIA DOWNLOAD RESPONSE ===', redactUrls(result));
     return result;
   }
 
@@ -262,7 +356,36 @@ class MediaService {
     }
   }
 
-  async downloadToLocal({ mediaId, chatId, messageType, filename, onProgress, force = false, messageId = null, groupId = null, mediaUrl = null, expectedSize = null, expectedHash = null }) {
+  async downloadToLocal(args = {}) {
+    if (!args?.mediaId) throw new Error('mediaId is required');
+    const key = String(args.mediaId);
+    const running = this.inflightLocal.get(key);
+    if (running) {
+      if (typeof args.onProgress === 'function') running.listeners.add(args.onProgress);
+      console.log('[MEDIA:DOWNLOAD:JOIN_INFLIGHT]', key);
+      return running.promise;
+    }
+    const listeners = new Set();
+    if (typeof args.onProgress === 'function') listeners.add(args.onProgress);
+    const entry = { listeners, promise: null };
+    entry.promise = this._downloadToLocalOnce({
+      ...args,
+      onProgress: (progress) => {
+        listeners.forEach((fn) => {
+          try {
+            const r = fn(progress);
+            if (r && typeof r.catch === 'function') r.catch(() => {});
+          } catch { /* listener errors never break the transfer */ }
+        });
+      },
+    }).finally(() => {
+      if (this.inflightLocal.get(key) === entry) this.inflightLocal.delete(key);
+    });
+    this.inflightLocal.set(key, entry);
+    return entry.promise;
+  }
+
+  async _downloadToLocalOnce({ mediaId, chatId, messageType, filename, onProgress, force = false, messageId = null, groupId = null, mediaUrl = null, expectedSize = null, expectedHash = null }) {
     if (!mediaId) throw new Error('mediaId is required');
 
     const existing = await localStorageService.getMediaFile(mediaId);
@@ -278,9 +401,25 @@ class MediaService {
 
     let downloadUrl = null;
 
-    // Try the download API first — uses silent version to avoid error toasts
-    // when it fails for group media (where mediaId is actually a messageId).
-    const signed = await this.getDownloadUrlSilent(mediaId, chatId, { messageId, groupId });
+    // Try the download API first — silent (no error toasts) because it fails
+    // for some group media where a direct URL fallback exists. Remember WHY it
+    // failed: with no fallback URL, an offline failure must surface as a
+    // network error (retry icon), not "Download URL not available" (which the
+    // UI treats as the server having lost the file).
+    let signed = null;
+    let signedNetworkError = null;
+    try {
+      signed = await this.getDownloadUrl(mediaId, chatId, { messageId, groupId });
+    } catch (err) {
+      // apiCall rejects an HTTP error with the response BODY (plain object) and
+      // a transport failure with the axios error itself (code, no response).
+      const isTransport = Boolean(err && (err.isAxiosError || err.code) && !err.response);
+      if (isTransport) signedNetworkError = err;
+      // Typed "file is gone" answer (MEDIA_NOT_UPLOADED / DELETED / LOST /
+      // EXPIRED): no URL fallback can succeed — show it, don't spin.
+      const goneReason = !isTransport ? unavailableReasonFromBody(err) : null;
+      if (goneReason) throw await markServerUnavailable({ mediaId, messageId, reason: goneReason });
+    }
     // Resolve for the CURRENT env — the server-returned URL is baked from
     // FILE_BASE_URL at upload time and may be relative or point at a LAN host.
     downloadUrl = resolveMediaFileUrl(signed?.data?.downloadUrl || signed?.downloadUrl || null);
@@ -288,10 +427,13 @@ class MediaService {
     // Fallback: use the direct media URL from the message (common for group media)
     if (!downloadUrl && mediaUrl) {
       downloadUrl = resolveMediaFileUrl(mediaUrl);
-      console.log('[MEDIA:DOWNLOAD:DIRECT_URL]', downloadUrl);
+      console.log('[MEDIA:DOWNLOAD:DIRECT_URL]', redactUrls(downloadUrl));
     }
 
     if (!downloadUrl) {
+      if (signedNetworkError) {
+        throw new Error(`Network error: ${signedNetworkError?.message || 'download link request failed'}`);
+      }
       throw new Error('Download URL not available');
     }
 
@@ -351,7 +493,10 @@ class MediaService {
 
     const downloadKey = String(mediaId);
     let lastProgress = 0;
+    let lastBytesAt = Date.now();
+    let lastQueueWriteAt = 0;
     const onTaskProgress = (event) => {
+      lastBytesAt = Date.now();
       // Servers/proxies that stream without Content-Length report
       // totalBytesExpectedToWrite as 0 OR -1 (-1 is truthy — never `||` it!),
       // which left the ring stuck at 0% for the whole download ("no progress
@@ -368,7 +513,13 @@ class MediaService {
       progress = Math.max(lastProgress, progress);
       lastProgress = progress;
       if (typeof onProgress === 'function') onProgress(progress);
-      localStorageService.updateDownloadQueue(mediaId, { status: 'downloading', progress }).catch(() => {});
+      // Throttled: the queue row is one JSON blob rewritten per write — doing
+      // it on every native progress tick janked the JS thread.
+      const now = Date.now();
+      if (now - lastQueueWriteAt >= QUEUE_PROGRESS_WRITE_MS) {
+        lastQueueWriteAt = now;
+        localStorageService.updateDownloadQueue(mediaId, { status: 'downloading', progress }).catch(() => {});
+      }
     };
 
     // Run a resumable task and translate an intentional pause/cancel into a
@@ -377,11 +528,33 @@ class MediaService {
       this.activeDownloads.set(downloadKey, task);
       let result = null;
       let taskError = null;
+      // Stall watchdog: no bytes for STALL_TIMEOUT_MS → pause the task (keeps
+      // its partial bytes as a resume snapshot) and fail it as a retryable
+      // network error, so a dead connection can never leave the ring spinning
+      // forever. The next attempt resumes from the snapshot.
+      let stalled = false;
+      lastBytesAt = Date.now();
+      const watchdog = setInterval(() => {
+        if (stalled || Date.now() - lastBytesAt < STALL_TIMEOUT_MS) return;
+        if (this.downloadStopRequests.has(downloadKey)) return; // user pause/cancel in progress
+        stalled = true;
+        console.log('[MEDIA:DOWNLOAD:STALLED]', { mediaId: downloadKey });
+        (async () => {
+          try {
+            const snap = await task.pauseAsync();
+            const savable = snap || (typeof task.savable === 'function' ? task.savable() : null);
+            if (savable?.url && savable?.fileUri) {
+              await this._setPausedDownloadSnapshot(downloadKey, savable);
+            }
+          } catch { /* task may already have settled */ }
+        })();
+      }, STALL_CHECK_MS);
       try {
         result = mode === 'resume' ? await task.resumeAsync() : await task.downloadAsync();
       } catch (err) {
         taskError = err;
       } finally {
+        clearInterval(watchdog);
         this.activeDownloads.delete(downloadKey);
       }
 
@@ -389,7 +562,55 @@ class MediaService {
       this.downloadStopRequests.delete(downloadKey);
       if (stopRequest === 'cancel') throw new Error(DOWNLOAD_CANCELLED_MESSAGE);
       if (stopRequest === 'pause') throw new Error(DOWNLOAD_PAUSED_MESSAGE);
-      if (taskError) throw taskError;
+      if (stalled) throw new Error(DOWNLOAD_STALLED_MESSAGE);
+      if (taskError) {
+        // Android: a dropped connection (Wi-Fi off, network switch) rejects
+        // the task but LEAVES the partial file on disk, and its resumeData is
+        // just that byte count (Range: bytes=N-). Without a snapshot here the
+        // retry restarted from 0 — a 100MB video lost everything on a blip.
+        // iOS: NSURLSession's resumeData is an opaque blob that only the native
+        // side has. plugins/withFileSystemIosResumeDataFix.js appends it to
+        // the rejection as "[resumeData=<base64>]". Save it, and strip it from
+        // the message so ~20 KB of base64 never reaches logs, toasts or the
+        // error classifiers. An unpatched build has no marker → restart from 0.
+        if (Platform.OS === 'ios') {
+          const rawMessage = String(taskError?.message || '');
+          const marker = rawMessage.match(/\s*\[resumeData=([A-Za-z0-9+/=]+)\]/);
+          if (marker) {
+            try { taskError.message = rawMessage.replace(marker[0], ''); } catch { /* frozen error */ }
+            try {
+              const savable = typeof task.savable === 'function' ? task.savable() : null;
+              await this._setPausedDownloadSnapshot(downloadKey, {
+                ...(savable || {}),
+                url: savable?.url,
+                fileUri: savable?.fileUri || destination,
+                resumeData: marker[1],
+              });
+              if (savable?.url) {
+                try { taskError.resumable = true; } catch { /* frozen error */ }
+              }
+            } catch { /* no snapshot → the retry starts over, as before */ }
+          }
+        }
+        if (Platform.OS === 'android') {
+          try {
+            const info = await FileSystem.getInfoAsync(task?.savable?.()?.fileUri || destination, { size: true });
+            const partial = Number(info?.size || 0);
+            if (info?.exists && partial > 0) {
+              const savable = typeof task.savable === 'function' ? task.savable() : null;
+              await this._setPausedDownloadSnapshot(downloadKey, {
+                ...(savable || {}),
+                url: savable?.url,
+                fileUri: savable?.fileUri || destination,
+                resumeData: String(partial),
+              });
+              // Tells the resume path below to KEEP this snapshot.
+              try { taskError.resumable = true; } catch { /* frozen error */ }
+            }
+          } catch { /* no snapshot → the retry starts over, as before */ }
+        }
+        throw taskError;
+      }
       // pauseAsync can settle downloadAsync with an empty result on some
       // platforms — never treat that as a completed download.
       if (!result) throw new Error(DOWNLOAD_PAUSED_MESSAGE);
@@ -398,7 +619,7 @@ class MediaService {
 
     const attemptDownload = async (url) =>
       runTask(
-        FileSystem.createDownloadResumable(url, destination, { headers: headersForUrl(url) }, onTaskProgress),
+        FileSystem.createDownloadResumable(url, destination, { headers: headersForUrl(url), ...DOWNLOAD_SESSION_OPTIONS }, onTaskProgress),
         'download'
       );
 
@@ -413,17 +634,47 @@ class MediaService {
     const pausedSnapshot = await this.getPausedDownloadSnapshot(mediaId);
     if (pausedSnapshot?.url && pausedSnapshot?.fileUri) {
       try {
+        // Android resumes with a plain Range request, so it can (and must) use
+        // the link we just fetched: signed links live 300s, and resuming a
+        // longer outage on the snapshot's link got a 403 → full restart. iOS
+        // resumeData embeds its own request, so its URL is irrelevant there.
+        const resumeUrl = Platform.OS === 'android' && downloadUrl ? downloadUrl : pausedSnapshot.url;
+        let resumeData = pausedSnapshot.resumeData || undefined;
+        if (Platform.OS === 'android') {
+          // A Range resume APPENDS to the partial file, so the offset must be
+          // the bytes actually on disk (a pause can land a last buffer after
+          // the snapshot's count was read). No partial file → start over.
+          const info = await FileSystem.getInfoAsync(pausedSnapshot.fileUri, { size: true }).catch(() => null);
+          const onDisk = Number(info?.size || 0);
+          if (!info?.exists || onDisk <= 0) throw new Error('partial file missing');
+          resumeData = String(onDisk);
+        }
         const resumeTask = FileSystem.createDownloadResumable(
-          pausedSnapshot.url,
+          resumeUrl,
           pausedSnapshot.fileUri,
-          { headers: headersForUrl(pausedSnapshot.url) },
+          { headers: headersForUrl(resumeUrl), ...DOWNLOAD_SESSION_OPTIONS },
           onTaskProgress,
-          pausedSnapshot.resumeData || undefined
+          resumeData
         );
         ({ localPath, httpStatus } = await runTask(resumeTask, 'resume'));
         await this._removePausedDownloadSnapshot(mediaId);
+        // Android appends the resumed body to the partial file. 200 = the
+        // server ignored Range and sent the WHOLE file after the partial bytes
+        // (corrupt); 416 = nothing left to send / stale offset. Either way the
+        // file can't be trusted — start over clean.
+        if (Platform.OS === 'android' && (httpStatus === 200 || httpStatus === 416)) {
+          console.log('[MEDIA:DOWNLOAD:RESUME_REJECTED]', { mediaId, httpStatus });
+          try { await FileSystem.deleteAsync(pausedSnapshot.fileUri, { idempotent: true }); } catch { /* best-effort */ }
+          localPath = undefined;
+          httpStatus = undefined;
+        }
       } catch (err) {
         if (isDownloadPausedError(err) || isDownloadCancelledError(err)) throw err;
+        // Stalled again mid-resume: the watchdog saved a newer snapshot — keep
+        // it so the next retry continues from there.
+        if (/download stalled/i.test(String(err?.message || ''))) throw err;
+        // Connection dropped mid-resume: runTask saved the newer offset — keep it.
+        if (err?.resumable) throw err;
         await this.discardPausedDownload(mediaId);
         localPath = undefined;
         httpStatus = undefined;
@@ -441,13 +692,36 @@ class MediaService {
     // the freshly-resolved inline URL carries no such disposition.
     if (httpStatus === 400 || httpStatus === 401 || httpStatus === 403 || httpStatus === 410) {
       try { await FileSystem.deleteAsync(localPath, { idempotent: true }); } catch { /* best-effort */ }
-      const resolveId = String(messageId || mediaId);
-      const resolved = await mediaResolve([resolveId]);
-      const entry = resolved?.[resolveId] || resolved?.[String(mediaId)] || null;
-      const freshRaw =
-        entry?.mediaUrl ||
-        entry?.previewUrl ||
-        (Array.isArray(entry?.items) ? (entry.items[0]?.mediaUrl || entry.items[0]?.previewUrl) : null);
+      // The token may have been refreshed since the download started (a 401
+      // on our own-origin URL) — re-read it before the retry.
+      try { authToken = (await getAccessToken()) || authToken; } catch { /* keep the old one */ }
+      // Ask by the media's OWN id first, then the message id. For an album the
+      // message id resolves to the parent entry whose items[] are per-tile —
+      // pick the tile whose id matches; items[0] only when it's the sole item
+      // (blindly taking items[0] downloaded the FIRST photo into every tile).
+      const mediaKey = String(mediaId);
+      const msgKey = messageId ? String(messageId) : null;
+      const resolved = await mediaResolve(msgKey && msgKey !== mediaKey ? [mediaKey, msgKey] : [mediaKey]);
+      const pickFromEntry = (entry) => {
+        if (!entry) return null;
+        if (entry.mediaUrl || entry.previewUrl) return entry.mediaUrl || entry.previewUrl;
+        const items = Array.isArray(entry.items) ? entry.items : [];
+        const match = items.find((it) => [it?.mediaId, it?._id, it?.id, it?.itemId]
+          .some((v) => v != null && String(v) === mediaKey));
+        const item = match || (items.length === 1 ? items[0] : null);
+        return item ? (item.mediaUrl || item.previewUrl || null) : null;
+      };
+      // /resolve answers `unavailable:{code,reason}` when the file can't be
+      // had at all — that is final, not a stale link.
+      const goneEntry = [resolved?.[mediaKey], msgKey ? resolved?.[msgKey] : null]
+        .find((e) => e?.unavailable && !(Array.isArray(e?.items) && e.items.length) && !e?.mediaUrl);
+      if (goneEntry) {
+        try { await FileSystem.deleteAsync(localPath, { idempotent: true }); } catch { /* best-effort */ }
+        throw await markServerUnavailable({
+          mediaId, messageId, reason: goneEntry.unavailable.reason || goneEntry.unavailable.code,
+        });
+      }
+      const freshRaw = pickFromEntry(resolved?.[mediaKey]) || (msgKey ? pickFromEntry(resolved?.[msgKey]) : null);
       const freshUrl = freshRaw ? resolveMediaFileUrl(freshRaw) : null;
       if (freshUrl) {
         console.log('[MEDIA:DOWNLOAD:RESOLVE_RETRY]', { mediaId, httpStatus });
@@ -461,12 +735,16 @@ class MediaService {
     // as failure and remove the poisoned file.
     if (httpStatus && (httpStatus < 200 || httpStatus >= 300)) {
       try { await FileSystem.deleteAsync(localPath, { idempotent: true }); } catch { /* best-effort */ }
+      // A server refusal (404/410, or 400/401/403 even after a fresh URL) is
+      // parked as 'unavailable' — NOT in the pending set, so boot/reconnect
+      // resume stops re-hitting it forever. A user tap still retries it.
+      const permanent = isMediaUnavailableError(`HTTP ${httpStatus}`);
       await localStorageService.updateDownloadQueue(mediaId, {
-        status: 'failed',
+        status: permanent ? 'unavailable' : 'failed',
         progress: 0,
         error: `HTTP ${httpStatus}`,
       }).catch(() => {});
-      console.log('[MEDIA:DOWNLOAD:HTTP_ERROR]', { mediaId, httpStatus, downloadUrl });
+      console.log('[MEDIA:DOWNLOAD:HTTP_ERROR]', { mediaId, httpStatus, downloadUrl: redactUrls(downloadUrl) });
       throw new Error(`Download failed (HTTP ${httpStatus})`);
     }
 

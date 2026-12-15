@@ -249,6 +249,9 @@ class LocalStorageService {
       delete mediaMap[key];
       await this._writeObject(KEY_MEDIA_FILES, mediaMap);
     });
+    // A 'completed' queue row for a file that's gone made DownloadQueue.add a
+    // silent no-op (album tile ignored every tap) — drop it with the record.
+    await this.removeFromDownloadQueue(key).catch(() => {});
   }
 
   async getMediaFile(mediaId) {
@@ -425,6 +428,9 @@ class LocalStorageService {
     return removed;
   }
 
+  // NOT run automatically any more (WhatsApp never auto-deletes downloaded
+  // media): evicting files here made every old photo come back as "Couldn't
+  // download — ask to resend". Kept for an explicit, user-initiated cleanup.
   async enforceStorageQuota(maxBytes = 1024 * 1024 * 1024) {
     await this.init();
     return serial(KEY_MEDIA_FILES, async () => {

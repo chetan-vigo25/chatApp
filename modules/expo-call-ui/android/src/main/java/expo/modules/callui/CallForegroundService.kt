@@ -46,6 +46,7 @@ class CallForegroundService : Service() {
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
     if (intent?.action == ACTION_STOP) {
+      stopRinger()
       stopForegroundCompat()
       stopSelf()
       return START_NOT_STICKY
@@ -79,18 +80,22 @@ class CallForegroundService : Service() {
     val notification = if (incoming) {
       ExpoCallUiModule.buildIncomingNotification(
         this, callId, intent.getStringExtra(EXTRA_CALLER_ID), name, image, type,
-        intent.getBooleanExtra(EXTRA_FULL_SCREEN, true)
+        intent.getBooleanExtra(EXTRA_FULL_SCREEN, true),
+        intent.getBooleanExtra(EXTRA_FRESH_TASK, false)
       )
     } else {
       buildNotification(callId, name, image, isVideo, startedAtMs, state)
     }
     val notifId = if (incoming) callId.hashCode() else ONGOING_NOTIF_ID
+    // Answered (ongoing / connecting) or outgoing: the incoming ring is over.
+    if (!incoming) stopRinger()
     val promoted = if (incoming) startForegroundForRing(notification, notifId)
       else startForegroundWithType(notification, isVideo, notifId)
     // startForeground() has now run for this start — a stop() that arrived while
     // it was queued can be honoured safely (see deferredStopPending).
     if (startHandled()) {
       android.util.Log.i(TAG, "applying stop() that arrived while this start was pending")
+      stopRinger()
       stopForegroundCompat()
       // stopSelf(startId), NOT stopSelf(): during a ring re-post burst another
       // startForegroundService() can already be queued behind this one. A plain
@@ -108,10 +113,114 @@ class CallForegroundService : Service() {
       // crash the whole app and drop the live call. Stop immediately; the in-app
       // call UI still shows the timer, so the only thing lost is the status-bar
       // notification — never the call.
+      stopRinger()
       stopSelf()
       return START_NOT_STICKY
     }
+    if (incoming) startRinger(callId)
     return START_STICKY
+  }
+
+  // ── The incoming RING sound, owned by this service ──
+  // The ring used to be the notification channel's sound, and Android does not
+  // keep that playing: it plays the ringtone file ONCE (10s on A063), and it
+  // stops it the instant the notification counts as SEEN — which a full-screen
+  // call screen over the lock screen does at once. Measured on A063 2026-12-11:
+  // ring screen up for the whole 40s ring, ringtone audible for 0.8s
+  // (focus 18:43:39.17 → 18:43:40.01, right as notification_panel_hidden fired).
+  // WhatsApp-style: the service rings, loops, until the call is answered /
+  // declined / cancelled / timed out (every one of those stops this service),
+  // capped at RING_MAX_MS in case no stop ever arrives.
+  private var ringtone: android.media.Ringtone? = null
+  private var ringerCallId: String? = null
+  private var focusRequest: android.media.AudioFocusRequest? = null
+  private val ringHandler = android.os.Handler(android.os.Looper.getMainLooper())
+  private val ringCap = Runnable { stopRinger() }
+  // Pre-API-28 Ringtone cannot loop: re-start it whenever it finishes.
+  private val ringLoop = object : Runnable {
+    override fun run() {
+      val r = ringtone ?: return
+      try { if (!r.isPlaying) r.play() } catch (_: Exception) {}
+      ringHandler.postDelayed(this, 1_000L)
+    }
+  }
+
+  private fun startRinger(callId: String) {
+    if (ringerCallId == callId) return // re-post of the same ring — keep ringing
+    stopRinger()
+    if (ExpoCallUiModule.wasCancelled(callId)) return
+    ringerCallId = callId
+    val am = getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager
+    val mode = am?.ringerMode ?: android.media.AudioManager.RINGER_MODE_NORMAL
+    val attrs = android.media.AudioAttributes.Builder()
+      .setUsage(android.media.AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+      .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION)
+      .build()
+    if (mode == android.media.AudioManager.RINGER_MODE_NORMAL) {
+      try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && am != null) {
+          val req = android.media.AudioFocusRequest.Builder(android.media.AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+            .setAudioAttributes(attrs).build()
+          am.requestAudioFocus(req)
+          focusRequest = req
+        }
+        val uri = android.media.RingtoneManager.getDefaultUri(android.media.RingtoneManager.TYPE_RINGTONE)
+        ringtone = android.media.RingtoneManager.getRingtone(this, uri)?.apply {
+          audioAttributes = attrs
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) isLooping = true
+          play()
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) ringHandler.postDelayed(ringLoop, 1_000L)
+        android.util.Log.i(TAG, "ring sound started for $callId")
+      } catch (e: Exception) {
+        android.util.Log.w(TAG, "ring sound failed: ${e.message}")
+      }
+    }
+    // Vibrate in vibrate mode always; in normal mode only when the user has
+    // "vibrate for calls" on. Silent mode: nothing (same as a phone call).
+    val vibrateInNormal = try {
+      android.provider.Settings.System.getInt(contentResolver, "vibrate_when_ringing", 0) == 1
+    } catch (_: Exception) { false }
+    if (mode == android.media.AudioManager.RINGER_MODE_VIBRATE ||
+      (mode == android.media.AudioManager.RINGER_MODE_NORMAL && vibrateInNormal)) {
+      try {
+        val v = vibrator()
+        val pattern = longArrayOf(0, 900, 700, 900, 700)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+          @Suppress("DEPRECATION")
+          v?.vibrate(android.os.VibrationEffect.createWaveform(pattern, 1), attrs)
+        } else {
+          @Suppress("DEPRECATION")
+          v?.vibrate(pattern, 1)
+        }
+      } catch (_: Exception) {}
+    }
+    ringHandler.postDelayed(ringCap, RING_MAX_MS)
+  }
+
+  private fun vibrator(): android.os.Vibrator? =
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
+      (getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? android.os.VibratorManager)?.defaultVibrator
+    else
+      @Suppress("DEPRECATION") (getSystemService(Context.VIBRATOR_SERVICE) as? android.os.Vibrator)
+
+  private fun stopRinger() {
+    ringHandler.removeCallbacks(ringCap)
+    ringHandler.removeCallbacks(ringLoop)
+    val hadRing = ringerCallId != null
+    ringerCallId = null
+    try { ringtone?.stop() } catch (_: Exception) {}
+    ringtone = null
+    if (hadRing) {
+      try { vibrator()?.cancel() } catch (_: Exception) {}
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        focusRequest?.let { req ->
+          try { (getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager)?.abandonAudioFocusRequest(req) } catch (_: Exception) {}
+        }
+      }
+      focusRequest = null
+      android.util.Log.i(TAG, "ring sound stopped")
+    }
   }
 
   private fun buildNotification(
@@ -346,6 +455,7 @@ class CallForegroundService : Service() {
   }
 
   override fun onDestroy() {
+    stopRinger()
     // Belt-and-braces: ensure the ongoing notification is gone when the service
     // is torn down via stopService() (no ACTION_STOP round-trip).
     try { NotificationManagerCompat.from(this).cancel(ONGOING_NOTIF_ID) } catch (_: Exception) { /* */ }
@@ -354,9 +464,11 @@ class CallForegroundService : Service() {
 
   companion object {
     const val TAG = "CallFgService"
+    private const val RING_MAX_MS = 75_000L
     const val ACTION_STOP = "expo.modules.callui.STOP_ONGOING"
     const val EXTRA_CALLER_ID = "callerId"
     const val EXTRA_FULL_SCREEN = "fullScreen"
+    const val EXTRA_FRESH_TASK = "freshTask"
     const val ONGOING_CHANNEL_ID = "calls_ongoing"
     const val ONGOING_NOTIF_ID = 424242
 
@@ -401,11 +513,15 @@ class CallForegroundService : Service() {
     // call or nothing runs) — so a cancel for that call can stop the service
     // without touching a different, live call.
     @Volatile var ringingCallId: String? = null
+    // When the CURRENT ring began (not reset by re-posts of the same call), so
+    // the keyguard backstop can bound a ring whose cancel never arrived.
+    @Volatile var ringingSince: Long = 0L
 
     fun startForIncoming(
       ctx: Context, callId: String, callerId: String?, name: String?, image: String?, type: String?,
-      fullScreen: Boolean = true
+      fullScreen: Boolean = true, freshTask: Boolean = false
     ) {
+      if (ringingCallId != callId) ringingSince = System.currentTimeMillis()
       ringingCallId = callId
       val i = Intent(ctx, CallForegroundService::class.java).apply {
         putExtra(EXTRA_CALL_ID, callId)
@@ -415,6 +531,7 @@ class CallForegroundService : Service() {
         putExtra(EXTRA_CALL_TYPE, type ?: "audio")
         putExtra(EXTRA_STATE, "incoming")
         putExtra(EXTRA_FULL_SCREEN, fullScreen)
+        putExtra(EXTRA_FRESH_TASK, freshTask)
       }
       startRequested(ctx, i)
     }

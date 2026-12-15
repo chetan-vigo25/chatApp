@@ -5,6 +5,7 @@ import { isMongoObjectId, sqlIsObjectId, dropAlternateIdTwins } from '../utils/m
 import { upsertWithRetry } from '../utils/catchupChunks';
 import { createEarlyReceiptBuffer, statusAtAck, watermarkTickDecision } from '../utils/receiptStatus';
 import { shouldApplyEdit } from '../utils/messageEditPolicy';
+import { normaliseUnavailableReason, pickMediaAvailability } from '../utils/mediaRef';
 
 // T-A-01: delivered/seen receipts that arrive before the temp->server id swap
 // match no row. Remembered here (60 s, bounded) by every id they name and
@@ -14,7 +15,7 @@ const earlyReceipts = createEarlyReceiptBuffer({ ttlMs: 60000, max: 500 });
 const peekEarlyReceipt = (ids) => earlyReceipts.peek(ids);
 
 const DB_NAME = 'TalksTry.db';
-const DB_VERSION = 17;
+const DB_VERSION = 18;
 
 // Where the destructive recreate stashes pending unsent messages, and where the
 // last init outcome is recorded for telemetry. See _deleteCorruptDB / _recordOutcome.
@@ -855,6 +856,23 @@ const runMigrations = async (db) => {
       }
     }
 
+    // V18: receiver "File unavailable" state (media reliability contract).
+    // `media_status` = 'available' | 'unavailable' (NULL = server said nothing),
+    // `media_unavailable_reason` = not_uploaded | deleted | lost | expired.
+    // Written only when a source actually carries the state, so a later partial
+    // upsert never wipes it (see _runInsert); cleared by message:media:attached.
+    if (currentVersion < 18) {
+      for (const col of ['media_status TEXT', 'media_unavailable_reason TEXT']) {
+        try {
+          await db.execAsync(`ALTER TABLE messages ADD COLUMN ${col};`);
+        } catch (e) {
+          if (!/duplicate column/i.test(e?.message || '')) {
+            console.warn('[ChatDB] V18 migration warning:', e?.message);
+          }
+        }
+      }
+    }
+
     // The tracking module was removed — drop any leftover queued tracking rows
     // so they are never replayed as location fixes.
     try {
@@ -944,6 +962,10 @@ const rowToMsg = (row) => {
     isEdited: Boolean(row.is_edited),
     editedAt: row.edited_at,
     editVersion: row.edit_version != null ? Number(row.edit_version) : 0,
+    // Server-confirmed availability (V18). The bubble derives "File
+    // unavailable" + reason from these two fields only.
+    mediaStatus: row.media_status || null,
+    mediaUnavailableReason: row.media_unavailable_reason || null,
     mediaUrl: row.media_url,
     mediaType: row.media_type,
     previewUrl: row.preview_url,
@@ -1914,6 +1936,18 @@ const _runInsert = async (db, msg, _retried = false) => {
         );
       } catch {}
     }
+    // Media availability (V18) — same separate-statement pattern. Only written
+    // when the incoming message carries it, so tick/partial upserts keep the
+    // stored state.
+    const avail = pickMediaAvailability(msg);
+    if (avail.mediaStatus) {
+      try {
+        await db.runAsync(
+          `UPDATE messages SET media_status = $s, media_unavailable_reason = $r WHERE id = $id`,
+          { $s: avail.mediaStatus, $r: avail.mediaUnavailableReason || null, $id: id },
+        );
+      } catch {}
+    }
   } catch (err) {
     // Handle unique constraint violation on server_message_id:
     // Another row with the same server_message_id but different id exists
@@ -2451,6 +2485,7 @@ const updateMessageStatus = async (messageId, newStatus) => {
   if (!messageId || !newStatus) return false;
   const np = STATUS_PRIORITY[newStatus] || 0;
 
+  // (markSendRefused below is the one 'failed' write that skips the T-A-12 guard.)
   // Protected / unknown target (scheduled/cancelled/processing/failed → priority 0):
   // not part of the monotonic forward chain, so write it directly (serialized),
   // bypassing the coalescer. Rare path (e.g. marking a send failed).
@@ -3008,6 +3043,114 @@ const patchCallDetails = async (ids, callDetails) => {
     patched = true;
   }
   return patched;
+};
+
+// Persist the server's verdict on a media file (download/blob errorCode or a
+// /resolve `unavailable`). Matched by mediaId (single-media rows only — an
+// album tile failing must not mark the whole album) and/or message ids.
+// Returns the affected rows as { id, chatId } so callers can refresh threads.
+// The server REFUSED this send (terminal socket ack: MEDIA_REF_REQUIRED /
+// MEDIA_ACCESS_DENIED / MEDIA_UNAVAILABLE). The media pipeline stamps its own
+// client-minted msg_ id as server_message_id before the ack, so the T-A-12
+// guard in updateMessageStatus reads that as "accepted" and refuses 'failed'.
+// A refusal is the server's own word for this clientMessageId, so only a real
+// server seq (the message truly stored) still wins.
+const markSendRefused = async (clientId) => {
+  if (!clientId) return false;
+  const key = String(clientId);
+  _statusBuffer.delete(key);
+  return runExclusive(async () => {
+    const db = await getDB();
+    await db.runAsync(
+      `UPDATE messages SET status = 'failed'
+        WHERE (id = $id OR temp_id = $id OR client_message_id = $id)
+          AND (seq IS NULL OR seq = 0)`,
+      { $id: key }
+    );
+    return true;
+  }).catch((err) => { console.warn('[ChatDB] markSendRefused error:', err?.message); return false; });
+};
+
+const setMediaAvailability = async ({ mediaId = null, messageIds = [], status, reason = null } = {}) => {
+  if (status !== 'available' && status !== 'unavailable') return [];
+  const ids = (messageIds || []).filter(Boolean).map(String);
+  if (!mediaId && !ids.length) return [];
+  const db = await getDB();
+  const conds = [];
+  const params = {};
+  if (mediaId) {
+    conds.push(`(media_id = $mid AND COALESCE(type, '') != 'album')`);
+    params.$mid = String(mediaId);
+  }
+  if (ids.length) {
+    const ph = ids.map((_, i) => `$k${i}`).join(',');
+    ids.forEach((k, i) => { params[`$k${i}`] = k; });
+    conds.push(`((id IN (${ph}) OR server_message_id IN (${ph}) OR client_message_id IN (${ph})) AND COALESCE(type, '') != 'album')`);
+  }
+  const where = conds.join(' OR ');
+  let rows = [];
+  try {
+    rows = await db.getAllAsync(`SELECT id, chat_id FROM messages WHERE ${where}`, params);
+    if (!rows.length) return [];
+    await db.runAsync(
+      `UPDATE messages SET media_status = $s, media_unavailable_reason = $r WHERE ${where}`,
+      { ...params, $s: status, $r: status === 'unavailable' ? (normaliseUnavailableReason(reason) || null) : null },
+    );
+  } catch (e) {
+    console.warn('[ChatDB] setMediaAvailability failed:', e?.message);
+    return [];
+  }
+  return rows.map((r) => ({ id: r.id, chatId: r.chat_id }));
+};
+
+// message:media:attached — the server repaired an earlier empty media row with
+// the real upload. Patch the media fields, mark it available, clear any
+// unavailable reason. Matched by messageId, then clientMessageId.
+const applyMediaAttached = async (evt) => {
+  const messageId = evt?.messageId ? String(evt.messageId) : null;
+  const clientId = evt?.clientMessageId ? String(evt.clientMessageId) : null;
+  if (!messageId && !clientId) return null;
+  const db = await getDB();
+  const row = await db.getFirstAsync(
+    `SELECT id, chat_id, payload FROM messages
+      WHERE ($m IS NOT NULL AND (id = $m OR server_message_id = $m))
+         OR ($c IS NOT NULL AND (id = $c OR client_message_id = $c OR temp_id = $c))
+      LIMIT 1`,
+    { $m: messageId, $c: clientId },
+  );
+  if (!row) return null;
+  let p = {};
+  try { p = row.payload ? JSON.parse(row.payload) : {}; } catch { p = {}; }
+  const items = Array.isArray(evt.mediaItems) && evt.mediaItems.length ? evt.mediaItems : null;
+  const nextPayload = {
+    ...p,
+    ...(evt.mediaMeta && typeof evt.mediaMeta === 'object' ? { mediaMeta: evt.mediaMeta } : {}),
+    ...(items ? { mediaItems: items } : {}),
+    ...(evt.mediaThumbnailUrl ? { mediaThumbnailUrl: evt.mediaThumbnailUrl } : {}),
+  };
+  await db.runAsync(
+    `UPDATE messages SET
+        media_id = COALESCE($mid, media_id),
+        media_url = COALESCE($url, media_url),
+        preview_url = COALESCE($thumb, preview_url),
+        type = COALESCE($type, type),
+        media_type = COALESCE($type, media_type),
+        media_items = COALESCE($items, media_items),
+        payload = $p,
+        media_status = 'available',
+        media_unavailable_reason = NULL
+      WHERE id = $id`,
+    {
+      $mid: evt.mediaId ? String(evt.mediaId) : null,
+      $url: evt.mediaUrl || null,
+      $thumb: evt.mediaThumbnailUrl || null,
+      $type: evt.messageType || null,
+      $items: items ? JSON.stringify(items) : null,
+      $p: JSON.stringify(nextPayload),
+      $id: row.id,
+    },
+  );
+  return { id: row.id, chatId: row.chat_id };
 };
 
 const getLatestMessage = async (chatId) => {
@@ -4564,6 +4707,9 @@ const saveMessages = upsertMessages;
 const loadMessagesWithReplies = loadMessages; // loadMessages now includes reply data
 
 export default {
+  setMediaAvailability,
+  markSendRefused,
+  applyMediaAttached,
   getDB, upsertMessage, upsertMessages, acknowledgeMessage, updateMessageStatus, clearScheduleData,
   loadMessages, loadMessagesWithReplies, getMessage, messageExists, findTempRowByContent, findPendingRowByMediaId, getLatestMessage, getLatestSenderName, patchCallDetails, getLatestSeq, getRecentSeqHole, getOldestSeq, isHistoryFullyLoaded, setHistoryFullyLoaded, getAllChatIds, getChatActivityMap, getOldestMessageTimestamp, getMessageCount, searchMessages, getClearedAt, getClearedAtSync,
   markMessageDeleted, deleteMessageForMe, restoreDeletedMessage, clearChat, deduplicateChat,

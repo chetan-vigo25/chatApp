@@ -35,6 +35,57 @@ const get = () => {
 
 let started = false;
 
+// ── Android ringback on the VOICE-CALL stream ───────────────────────────────
+// The expo-av ringback plays on STREAM_MUSIC, i.e. it follows the MEDIA
+// volume — a phone with media muted / at 0 (very common) rang in total
+// silence (measured on device: STREAM_MUSIC Muted:true, speaker 0, while
+// STREAM_VOICE_CALL can never go below 1). WhatsApp's ringback rides the call
+// stream. InCallManager's '_DTMF_' ringback is a ToneGenerator on
+// STREAM_VOICE_CALL playing the standard 440+480Hz ringback (same tone as our
+// wav), follows the call route (earpiece / speaker / headset / BT) and needs
+// no bundled asset. It may only run INSIDE the InCallManager session —
+// starting it before icm.start() would set MODE_IN_COMMUNICATION first, and
+// icm.start() would then save that as the "original" mode and restore it at
+// hang-up, leaving the phone stuck in call mode. So it is requested here and
+// only actually started once start() has run.
+let ringbackWanted = false;
+let ringbackPlaying = false;
+let onRingbackHandoff = null;
+
+const startToneRingback = (icm) => {
+  if (ringbackPlaying) return;
+  try {
+    icm.startRingback('_DTMF_');
+    ringbackPlaying = true;
+    if (onRingbackHandoff) { try { onRingbackHandoff(); } catch (_) { /* */ } }
+  } catch (_) { /* no-op */ }
+};
+
+/** Android only: does this platform play the ringback through InCallManager? */
+export const usesCallStreamRingback = () => Platform.OS === 'android' && !!get();
+
+/** Called when the call-stream ringback actually starts (to stop any other ringback). */
+export const setRingbackHandoff = (fn) => { onRingbackHandoff = fn; };
+
+/** Android: ringback on the voice-call stream (now, or as soon as the call session starts). */
+export const startRingback = () => {
+  if (Platform.OS !== 'android') return false;
+  const icm = get();
+  if (!icm) return false;
+  ringbackWanted = true;
+  if (started) startToneRingback(icm);
+  return started;
+};
+
+export const stopRingback = () => {
+  ringbackWanted = false;
+  if (!ringbackPlaying) return;
+  ringbackPlaying = false;
+  const icm = get();
+  if (!icm) return;
+  try { icm.stopRingback(); } catch (_) { /* no-op */ }
+};
+
 /** Call setup (dial or accept). Video calls default to the loudspeaker. */
 export const start = ({ video = false } = {}) => {
   const icm = get();
@@ -52,6 +103,7 @@ export const start = ({ video = false } = {}) => {
     }
     icm.start({ media: video ? 'video' : 'audio' });
     if (video) icm.setForceSpeakerphoneOn(true);
+    if (ringbackWanted) startToneRingback(icm);
   } catch (_) { /* no-op */ }
 };
 
@@ -89,6 +141,7 @@ export const bounceRoute = (on, delayMs = 250) => {
 export const stop = () => {
   const icm = get();
   if (!icm || !started) return;
+  stopRingback();
   started = false;
   try {
     icm.setForceSpeakerphoneOn(false);

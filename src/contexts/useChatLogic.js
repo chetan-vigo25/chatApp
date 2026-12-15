@@ -40,6 +40,8 @@ import {
   serverIdOf,
 } from '../utils/messageEditPolicy';
 import mediaDownloadManager, { MEDIA_DOWNLOAD_STATUS, resolveMediaIdentity } from '../services/MediaDownloadManager';
+import { isMediaUnavailableError } from '../services/MediaService';
+import { isServerMediaId, mediaRefProblem, pickMediaAvailability, readSendRefusal, redactUrls } from '../utils/mediaRef';
 import { apiCall } from '../Config/Https';
 import {
   clearChatLocalArtifacts,
@@ -783,6 +785,10 @@ export default function useChatLogic({ navigation, route }) {
   const socketCheckInterval = useRef(null);
   const isComponentMounted = useRef(true);
   const reconnectAttempts = useRef(0);
+  // mediaId → message whose bubble download failed on the NETWORK; re-run
+  // automatically on reconnect (see the connectivity effect).
+  const networkFailedDownloadsRef = useRef(new Map());
+  const handleDownloadMediaRef = useRef(null);
   const reconnectTimeoutRef = useRef(null);
   const searchTimeoutRef = useRef(null);
   const initialLoadDoneRef = useRef(false);
@@ -1409,14 +1415,15 @@ export default function useChatLogic({ navigation, route }) {
     }
 
     // Storage hygiene — once per app session, fire-and-forget, never blocks
-    // startup: usage snapshot, LRU quota eviction, orphaned-record cleanup,
-    // aged thumbnail-cache sweep.
+    // startup: usage snapshot, orphaned-record cleanup, aged thumbnail-cache
+    // sweep. NO automatic quota eviction: WhatsApp never deletes downloaded
+    // media on its own — the old 1GB LRU eviction deleted users' photos and
+    // they came back as "Couldn't download — ask to resend".
     if (!_storageHygieneRan) {
       _storageHygieneRan = true;
       (async () => {
         const usage = await localStorageService.getStorageUsage();
         console.log('[MEDIA:STORAGE:USAGE]', usage);
-        await localStorageService.enforceStorageQuota();
         await localStorageService.cleanupOrphanedMedia();
         await localStorageService.cleanupCache();
       })().catch(() => {});
@@ -1716,6 +1723,16 @@ export default function useChatLogic({ navigation, route }) {
       // re-enqueue with a fresh retry budget (their attempts died with the old
       // connection). User-paused/cancelled rows stay parked.
       setTimeout(() => { DownloadQueue.resumeInterrupted().catch(() => {}); }, 1500);
+      // Bubble downloads that failed on the network retry by themselves once
+      // it's back (WhatsApp) — through the full handleDownloadMedia path so
+      // the row's localUri / delivered-media status are written too.
+      setTimeout(() => {
+        const pending = Array.from(networkFailedDownloadsRef.current.values());
+        networkFailedDownloadsRef.current.clear();
+        pending.forEach((m) => {
+          Promise.resolve(handleDownloadMediaRef.current?.(m, { auto: true })).catch(() => {});
+        });
+      }, 2000);
     } else {
       setUserStatus("offline");
       if (reconnectTimeoutRef.current) {
@@ -1940,7 +1957,12 @@ export default function useChatLogic({ navigation, route }) {
       const callFp = (m.type === 'call' || m.messageType === 'call')
         ? `:c${m.payload?.outcome || ''}.${m.payload?.durationSec ?? ''}`
         : '';
-      const base = `${m.serverMessageId || m.id || m.tempId}:${m.status}:${m.isEdited ? 1 : 0}:${m.isDeleted ? 1 : 0}:${m.reactions ? Object.keys(m.reactions).join(',') : ''}${voFp}${callFp}${editFingerprint(m)}`;
+      // Media availability (File unavailable / repaired by media:attached) and
+      // the media id/url the repair patches — otherwise the gate swallows it.
+      const availFp = (m.mediaStatus || m.mediaUnavailableReason)
+        ? `:ma${m.mediaStatus || ''}.${m.mediaUnavailableReason || ''}.${m.mediaId || ''}`
+        : '';
+      const base = `${m.serverMessageId || m.id || m.tempId}:${m.status}:${m.isEdited ? 1 : 0}:${m.isDeleted ? 1 : 0}:${m.reactions ? Object.keys(m.reactions).join(',') : ''}${voFp}${callFp}${availFp}${editFingerprint(m)}`;
       if (m.status !== 'sending' && m.status !== 'uploading') return base;
       // localThumbUri flags: locally extracted video posters land via async
       // patches on sending rows — without them in the fingerprint the gate
@@ -2914,6 +2936,8 @@ export default function useChatLogic({ navigation, route }) {
         : (Array.isArray(apiMsg?.payload?.mediaItems) && apiMsg.payload.mediaItems.length
           ? apiMsg.payload.mediaItems
           : null),
+      // Server-side media availability (V18 columns); {} when not carried.
+      ...pickMediaAvailability(apiMsg),
       createdAt,
       timestamp: new Date(createdAt).getTime(),
       // Server-allocated monotonic per-chat sequence. MUST be preserved so the
@@ -7154,7 +7178,11 @@ export default function useChatLogic({ navigation, route }) {
 
   const updateMessageStatus = useCallback(async (tempId, status, serverData = null) => {
     const normalizedStatus = normalizeMessageStatus(status) || status;
-    const serverMessageId = serverData?.messageId || serverData?._id;
+    // A terminal server refusal is authoritative for this clientMessageId: it
+    // overrides the T-A-12 "already accepted" guard (fooled by the media
+    // pipeline's client-minted msg_ id); only a real server seq still wins.
+    const forceFailed = normalizedStatus === 'failed' && serverData?.refused === true;
+    const serverMessageId = forceFailed ? null : (serverData?.messageId || serverData?._id);
     // Server-allocated per-chat seq from the send ack — kept on the row so this
     // device's own messages are never seq-less (see acknowledgeMessage).
     const serverSeq = Number(serverData?.seq ?? serverData?.data?.seq);
@@ -7209,6 +7237,8 @@ export default function useChatLogic({ navigation, route }) {
           } else if (getMessageStatusPriority(effectiveStatus) < getMessageStatusPriority(m.status)) {
             nextStatus = m.status;
           }
+        } else if (forceFailed && !STATUS_OWNED_BY_HANDLERS.has(m.status)) {
+          nextStatus = Number(m.seq) > 0 ? m.status : 'failed';
         } else if (!STATUS_OWNED_BY_HANDLERS.has(m.status)) {
           // T-A-12: a late 'failed' (duplicate path, rejected socket ack while the
           // REST outbox succeeded) must not downgrade a row the server accepted.
@@ -7241,7 +7271,9 @@ export default function useChatLogic({ navigation, route }) {
       const cached = cid ? (ChatCache.getMessages(cid) || []).find((m) => keys.some((k) => (
         String(m.id || '') === k || String(m.serverMessageId || '') === k || String(m.tempId || '') === k
       ))) : null;
-      if (cached && effectiveStatus !== 'failed' && !STATUS_OWNED_BY_HANDLERS.has(cached.status)
+      if (cached && forceFailed && !(Number(cached.seq) > 0)) {
+        ChatCache.updateMessage(cid, cached.id, { status: 'failed' });
+      } else if (cached && effectiveStatus !== 'failed' && !STATUS_OWNED_BY_HANDLERS.has(cached.status)
         && getMessageStatusPriority(effectiveStatus) >= getMessageStatusPriority(cached.status)) {
         ChatCache.updateMessage(cid, cached.id, {
           status: effectiveStatus,
@@ -7267,7 +7299,9 @@ export default function useChatLogic({ navigation, route }) {
     }
 
     const targetId = serverMessageId || tempId;
-    if (targetId) {
+    if (forceFailed && tempId) {
+      ChatDatabase.markSendRefused(tempId).catch(() => {});
+    } else if (targetId) {
       SqliteWriter.enqueue('updateMessageStatus', { id: targetId, status: effectiveStatus }).catch(() => {});
     }
 
@@ -7316,14 +7350,14 @@ export default function useChatLogic({ navigation, route }) {
         // optimistic placeholder — the real mediaId only exists after a
         // successful upload. Blocks EVERY emit path (send, resend, offline
         // replay) — the message stays local as 'failed' instead.
-        const outboundType = String(payload?.messageType || '').toLowerCase();
-        if (['image', 'video', 'audio', 'file', 'album'].includes(outboundType)) {
-          const outboundMediaId = String(payload?.mediaId || '');
-          const hasAlbumItems = Array.isArray(payload?.mediaItems) && payload.mediaItems.length > 0;
-          if (!hasAlbumItems && (!outboundMediaId || /^temp_/i.test(outboundMediaId))) {
-            updateMessageStatus(tempId, 'failed');
-            return reject(new Error('media upload incomplete — message kept local'));
-          }
+        // The server's rule: a 24-hex mediaId, or for an album a 24-hex
+        // mediaId on EVERY item. A locally minted "msg_…" id, a temp_ id or a
+        // message UUID is not a media reference (and `document` is media too).
+        const refProblem = mediaRefProblem(payload);
+        if (refProblem) {
+          console.warn('[send:media:blocked]', { messageType: payload?.messageType, tempId, reason: refProblem });
+          updateMessageStatus(tempId, 'failed');
+          return reject(new Error('media upload incomplete — message kept local'));
         }
 
         const isGroupPayload = payload?.chatType === 'group' || payload?.groupId;
@@ -7373,22 +7407,36 @@ export default function useChatLogic({ navigation, route }) {
         // Shared ack handler — runs for both the live emit and the queued
         // (offline) replay that flushPendingEmitQueue fires on reconnect.
         const onAck = (response) => {
-          if (response && (response.status === true || response.success === true || response.data)) {
+          // Refusal FIRST: the server's refusal ack is {status:false, data:{code,…}}
+          // — it carries `data`, so a data-first success test swallowed every
+          // refusal and left the bubble on a lying single tick.
+          const refused = Boolean(response) && (response.status === false || response.success === false);
+          if (!refused && response && (response.status === true || response.success === true || response.data)) {
             reconcile(response);
             return resolve(response);
-          } else if (response && response.status === false) {
+          } else if (refused) {
             // The server's reason used to die inside the reject() — and because
             // the online path resolves optimistically before the ack lands,
             // nothing was ever attached to catch it. A rejected send left a red
             // retry icon with no way to find out why.
+            const refusal = readSendRefusal(response);
             console.warn('[send:ack:rejected]', sendEvent, {
               messageType: payload?.messageType,
               tempId,
-              code: response?.code || response?.data?.code || null,
-              message: response?.message || response?.data?.message || null,
+              code: refusal?.code || null,
+              message: refusal?.message || null,
+              retryable: refusal?.retryable ?? null,
               errors: response?.errors || response?.data?.errors || null,
             });
-            updateMessageStatus(tempId, 'failed');
+            // Terminal (e.g. MEDIA_REF_REQUIRED): replaying the same payload
+            // can never succeed — drop any durable outbox copy too.
+            if (refusal?.terminal) {
+              ChatDatabase.outboxRemove(tempId, { acked: false }).catch(() => {});
+              // The delivery watchdog must not silently re-emit a refused media send.
+              delete pendingMediaEmitRef.current[tempId];
+              mediaReemitTriedRef.current.add(tempId);
+            }
+            updateMessageStatus(tempId, 'failed', refusal?.terminal ? { refused: true } : null);
             return reject(new Error(response.message || 'send failed'));
           } else {
             reconcile(response);
@@ -9156,7 +9204,10 @@ export default function useChatLogic({ navigation, route }) {
     }
   }, [searchResults, currentSearchIndex, messages]);
 
-  const handleDownloadMedia = async (msg) => {
+  const handleDownloadMedia = async (msg, downloadOpts = {}) => {
+    // Resolved id hoisted so the catch marks FAILED under the SAME key the
+    // manager and the bubble use (it used to fall back to the raw message id).
+    let resolvedMediaIdForCatch = null;
     try {
       if (!msg) return;
 
@@ -9169,8 +9220,19 @@ export default function useChatLogic({ navigation, route }) {
         return;
       }
 
+      // The server already said this file can never be served (SQLite V18
+      // media_status). Show why instead of spinning a download that can't
+      // succeed; message:media:attached clears the state if it gets repaired.
+      if (String(msg?.mediaStatus || '') === 'unavailable') {
+        if (!downloadOpts?.auto) {
+          showMediaUnavailable({ reason: 'server-unavailable', unavailableReason: msg?.mediaUnavailableReason || null });
+        }
+        return null;
+      }
+
       const resolvedIdentity = resolveMediaIdentity(msg);
       const mediaId = String(resolvedIdentity?.mediaId || msg?.mediaId || msg?.serverMessageId || msg?.id || msg?.messageId || '');
+      resolvedMediaIdForCatch = mediaId || null;
       const serverMsgId = String(resolvedIdentity?.messageId || msg?.serverMessageId || msg?.id || msg?.messageId || '');
 
       // Resolve groupId: explicit field, or from chat data, or from chatIdRef for group chats
@@ -9179,7 +9241,7 @@ export default function useChatLogic({ navigation, route }) {
         msg?.groupId || resolvedIdentity?.groupId || chatData?.groupId || chatData?.group?._id || (isGroup ? chatIdRef.current : null)
       );
 
-      console.log('=== DOWNLOAD MSG DATA ===', JSON.stringify({
+      console.log('=== DOWNLOAD MSG DATA ===', redactUrls({
         mediaId,
         serverMsgId,
         isGroup,
@@ -9207,6 +9269,21 @@ export default function useChatLogic({ navigation, route }) {
           freshUrl = r?.mediaUrl || r?.previewUrl || null;
         } catch { /* fall through to the dialog */ }
         if (!freshUrl) {
+          // Offline the resolve simply couldn't run — that is not "the server
+          // lost it". Keep the retry icon and try again on reconnect.
+          if (!isConnected) {
+            networkFailedDownloadsRef.current.set(mediaId, msg);
+            setMediaDownloadStates((prev) => ({
+              ...prev,
+              [mediaId]: {
+                ...(prev[mediaId] || { mediaId }),
+                status: MEDIA_DOWNLOAD_STATUS.FAILED,
+                error: 'offline',
+                updatedAt: Date.now(),
+              },
+            }));
+            return null;
+          }
           showMediaUnavailable({ reason: 'no-media-url' });
           return;
         }
@@ -9267,6 +9344,7 @@ export default function useChatLogic({ navigation, route }) {
       );
 
       if (!localUri) throw new Error("Download failed");
+      networkFailedDownloadsRef.current.delete(mediaId);
 
       await localStorageService.upsertMediaFile({
         mediaId,
@@ -9324,7 +9402,7 @@ export default function useChatLogic({ navigation, route }) {
       return localUri;
   
     } catch (error) {
-      const stoppedId = String(msg?.mediaId || msg?.serverMessageId || msg?.id || '');
+      const stoppedId = String(resolvedMediaIdForCatch || msg?.mediaId || msg?.serverMessageId || msg?.id || '');
       const errText = String(error?.message || '');
 
       // User pressed pause/cancel — not a failure. MediaDownloadManager
@@ -9341,13 +9419,25 @@ export default function useChatLogic({ navigation, route }) {
       }
 
       console.log("❌ handleDownloadMedia error:", error);
-      // Storage full is the user's to fix — say so. Anything else (expired /
-      // deleted on the server, HTTP error, no URL) → the "Couldn't download"
-      // dialog ChatScreen shows (utils/mediaUnavailableBus).
+      // Storage full is the user's to fix — say so. Only a GENUINE server
+      // refusal (404/410, or still refused after a fresh link, no link at all)
+      // shows "Couldn't download — ask to resend". A network drop / timeout /
+      // stall is transient (WhatsApp): the bubble keeps its retry icon and the
+      // download re-runs by itself when the connection comes back.
       if (/storage full/i.test(errText)) {
         Alert.alert("Download failed", errText);
-      } else {
-        showMediaUnavailable({ reason: 'download-failed', detail: errText });
+      } else if (isMediaUnavailableError(error)) {
+        // Background auto-retry never pops a dialog the user didn't ask for.
+        // A typed server answer (MEDIA_DELETED / LOST / NOT_UPLOADED /
+        // EXPIRED, or /resolve unavailable) names the reason; MediaService has
+        // already stored it on the row so the bubble shows it too.
+        if (!downloadOpts?.auto) {
+          showMediaUnavailable(error?.isMediaUnavailable
+            ? { reason: 'server-unavailable', unavailableReason: error.mediaUnavailableReason || null }
+            : { reason: 'download-failed', detail: errText });
+        }
+      } else if (stoppedId) {
+        networkFailedDownloadsRef.current.set(stoppedId, msg);
       }
 
       const failedId = stoppedId;
@@ -9367,13 +9457,14 @@ export default function useChatLogic({ navigation, route }) {
   
       setDownloadProgress(prev => {
         const copy = { ...prev };
-        delete copy[String(msg?.mediaId || msg?.serverMessageId || msg?.id || '')];
+        delete copy[stoppedId];
         return copy;
       });
 
       return null;
     }
   };
+  handleDownloadMediaRef.current = handleDownloadMedia;
 
   const cleanupTempMediaUri = useCallback(async (uri) => {
     try {
@@ -11036,13 +11127,20 @@ export default function useChatLogic({ navigation, route }) {
   const reconcileStaleSendingMedia = useCallback(async () => {
     try {
       const cid = chatIdRef.current;
-      const isRealMediaId = (v) => v != null && String(v).length > 0 && !/^temp_/i.test(String(v));
+      // Only the server's 24-hex id is a real upload (a "msg_…" fallback is not).
+      const isRealMediaId = isServerMediaId;
       const stuck = (allMessagesRef.current || []).filter((m) => (
         m?.tempId
         && isOutgoingMessage(m, currentUserIdRef.current)
         && sameChatId(m?.chatId || cid, cid)
         && ['sending', 'uploading', 'uploaded'].includes(String(m?.status))
-        && ['image', 'video', 'audio', 'file', 'album'].includes(String(m?.type || m?.mediaType))
+        && ['image', 'video', 'audio', 'file', 'document', 'album'].includes(String(m?.type || m?.mediaType))
+        // A forward is never uploaded by this chat: ForwardMessageScreen emits
+        // it and its outbox row re-sends it. Healing it here re-emitted a
+        // second copy and — for url-only forwards (no mediaId) — painted a
+        // delivered forward as 'failed' just because the chat opened before
+        // the ack landed.
+        && !m?.isForwarded
       ));
       if (!stuck.length) return;
       const queuedIds = new Set(
@@ -11283,16 +11381,35 @@ export default function useChatLogic({ navigation, route }) {
     const isUploadedMediaCategory = ['image', 'video', 'audio', 'file', 'album'].includes(normalizedCategory);
     const existingMeta = msg?.mediaMeta || msg?.payload?.mediaMeta || {};
 
+    // "Failed — tap to retry" (server contract): when the local file still
+    // exists, RE-UPLOAD it and then send with the same clientMessageId. Re-
+    // emitting the old mediaId is what the server just refused when the
+    // refusal was MEDIA_UNAVAILABLE / MEDIA_ACCESS_DENIED — it would fail the
+    // same way forever. (Unchanged bytes dedupe server-side via sourceHash, so
+    // the re-upload is cheap when the file is still there.)
+    if (isUploadedMediaCategory) {
+      const localSource = msg?.payload?.file?.uri
+        || (Array.isArray(msg?.payload?.albumFiles) ? msg.payload.albumFiles[0]?.uri : null);
+      if (localSource) {
+        let localExists = false;
+        try { localExists = Boolean((await FileSystem.getInfoAsync(localSource))?.exists); } catch { localExists = false; }
+        if (localExists) {
+          await retryFailedMediaMessage(msg);
+          return;
+        }
+      }
+    }
+
     // BUG FIX: a failed upload's optimistic row carries LOCAL preview URIs in
     // mediaUrl and its tempId in id — the old `if (msg.mediaUrl)` gate happily
     // re-emitted message:send with mediaId = "temp_media_…" and fileSize null
     // (backend VALIDATION_ERROR). Only re-emit when the media actually
     // finished uploading: a real (non temp_) mediaId AND a remote http(s)
     // media URL. Anything else re-runs the UPLOAD via retryFailedMediaMessage.
-    const isTempIdValue = (value) => /^temp_/i.test(String(value || ''));
-    const candidateMediaId = String(
-      msg?.mediaId || existingMeta?.mediaId || msg?.serverMessageId || ''
-    );
+    // Only the server's 24-hex media id counts. The serverMessageId fallback
+    // was a MESSAGE id (UUID) — re-emitting it as a mediaId is exactly the
+    // refusal (MEDIA_REF_REQUIRED) the server now returns.
+    const candidateMediaId = String(msg?.mediaId || existingMeta?.mediaId || '');
     const remoteMediaUrl = [msg?.serverMediaUrl, msg?.mediaUrl, msg?.previewUrl, msg?.payload?.mediaUrl]
       .map((u) => String(u || ''))
       .find((u) => /^https?:\/\//i.test(u)) || '';
@@ -11306,8 +11423,7 @@ export default function useChatLogic({ navigation, route }) {
     ]
       .map((u) => String(u || ''))
       .find((u) => /^https?:\/\//i.test(u)) || '';
-    const hasUploadedMedia = Boolean(candidateMediaId)
-      && !isTempIdValue(candidateMediaId)
+    const hasUploadedMedia = isServerMediaId(candidateMediaId)
       && Boolean(remoteMediaUrl);
 
     // Albums never take the re-emit shortcut — a correct album emit needs
