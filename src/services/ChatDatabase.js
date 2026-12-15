@@ -2482,6 +2482,7 @@ const _flushStatusBuffer = async () => {
 // Public API unchanged: callers still call updateMessageStatus(id, status) and may
 // await the returned promise (resolves when the coalesced flush lands).
 const updateMessageStatus = async (messageId, newStatus) => {
+  if (String(newStatus) === 'failed') console.warn('[FAILED-TRACE] ChatDatabase.updateMessageStatus', { messageId });
   if (!messageId || !newStatus) return false;
   const np = STATUS_PRIORITY[newStatus] || 0;
 
@@ -3055,6 +3056,27 @@ const patchCallDetails = async (ids, callDetails) => {
 // guard in updateMessageStatus reads that as "accepted" and refuses 'failed'.
 // A refusal is the server's own word for this clientMessageId, so only a real
 // server seq (the message truly stored) still wins.
+// Chats this user messaged most in the recent window, most first — the
+// "Frequently contacted" section of the share picker (WhatsApp). Counts only
+// MY messages: being in a busy group I never write in isn't "contacting" it.
+const getFrequentChatIds = async ({ senderId, sinceMs, limit = 5, minCount = 2 } = {}) => {
+  if (!senderId) return [];
+  try {
+    const db = await getDB();
+    const rows = await db.getAllAsync(
+      `SELECT chat_id AS chatId, COUNT(*) AS n FROM messages
+        WHERE sender_id = $me AND timestamp >= $since
+          AND (is_deleted IS NULL OR is_deleted = 0) AND type != 'system'
+        GROUP BY chat_id HAVING n >= $min ORDER BY n DESC LIMIT $lim`,
+      { $me: String(senderId), $since: Number(sinceMs) || 0, $min: Number(minCount) || 1, $lim: Number(limit) || 5 }
+    );
+    return (rows || []).map((r) => String(r.chatId)).filter(Boolean);
+  } catch (err) {
+    console.warn('[ChatDB] getFrequentChatIds error:', err?.message);
+    return [];
+  }
+};
+
 const markSendRefused = async (clientId) => {
   if (!clientId) return false;
   const key = String(clientId);
@@ -3064,7 +3086,10 @@ const markSendRefused = async (clientId) => {
     await db.runAsync(
       `UPDATE messages SET status = 'failed'
         WHERE (id = $id OR temp_id = $id OR client_message_id = $id)
-          AND (seq IS NULL OR seq = 0)`,
+          AND (seq IS NULL OR seq = 0)
+          AND (server_message_id IS NULL OR server_message_id = ''
+               OR substr(server_message_id, 1, 4) = 'msg_'
+               OR substr(server_message_id, 1, 5) = 'temp_')`,
       { $id: key }
     );
     return true;
@@ -4709,6 +4734,7 @@ const loadMessagesWithReplies = loadMessages; // loadMessages now includes reply
 export default {
   setMediaAvailability,
   markSendRefused,
+  getFrequentChatIds,
   applyMediaAttached,
   getDB, upsertMessage, upsertMessages, acknowledgeMessage, updateMessageStatus, clearScheduleData,
   loadMessages, loadMessagesWithReplies, getMessage, messageExists, findTempRowByContent, findPendingRowByMediaId, getLatestMessage, getLatestSenderName, patchCallDetails, getLatestSeq, getRecentSeqHole, getOldestSeq, isHistoryFullyLoaded, setHistoryFullyLoaded, getAllChatIds, getChatActivityMap, getOldestMessageTimestamp, getMessageCount, searchMessages, getClearedAt, getClearedAtSync,

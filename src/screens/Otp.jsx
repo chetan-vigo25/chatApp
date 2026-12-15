@@ -53,7 +53,7 @@ export default function Otp({ navigation, route }) {
         const loadToken = async () => {
           try {
             const storedToken = await AsyncStorage.getItem('fcmToken');
-            console.log('fcmToken----------:', storedToken);
+            if (__DEV__) console.log('fcmToken loaded:', storedToken ? '…' + String(storedToken).slice(-6) : null);
             setFcmToken(storedToken);
           } catch (error) {
             console.log('Error getting FCM token:', error);

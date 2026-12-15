@@ -26,6 +26,9 @@ import { CallProvider } from './src/calls/CallProvider';
 import CallContentInset from './src/calls/components/CallContentInset';
 import AppLockGate from './src/components/AppLockGate';
 import { ShareIntentProvider } from 'expo-share-intent';
+// Must load before ShareIntentProvider's first native read: parks shares outside
+// React so a root swap can't lose them (src/share/shareIntentInbox.js).
+import './src/share/shareIntentInbox';
 import { LanguageProvider } from './src/components/Translate';
  
 import 'react-native-gesture-handler';
@@ -57,7 +60,7 @@ export default function App() {
           const token = await getFCMToken();
           if (token) {
             await AsyncStorage.setItem('fcmToken', token);
-            console.log('FCM token stored', token);
+            if (__DEV__) console.log('FCM token stored …' + String(token).slice(-6));
             // Register the CURRENT token with the backend session on every boot.
             // A rebuild/reinstall (or any FCM rotation) changes the token, but the
             // backend otherwise only learns it at login — so it keeps pushing to a

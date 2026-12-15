@@ -11,26 +11,15 @@ import {
   Alert,
   Animated,
   Keyboard,
-  DeviceEventEmitter,
 } from 'react-native';
 import { useTheme } from '../../contexts/ThemeContext';
 import { useSelector } from 'react-redux';
 import { Ionicons, FontAwesome6 } from '@expo/vector-icons';
 import { getSocket, isSocketConnected } from '../../Redux/Services/Socket/socket';
-import AsyncStorage from '@react-native-async-storage/async-storage';
 import { setForwardTimestamp } from '../../utils/forwardState';
 import { useRealtimeChatLists } from '../../contexts/RealtimeChatContext';
 import { businessPeerIdSet, isBusinessRow } from '../../utils/businessChat';
-import ChatCache from '../../services/ChatCache';
-import ChatDatabase from '../../services/ChatDatabase';
-import OutboxWorker from '../../services/OutboxWorker';
-import {
-  buildForwardMediaRef,
-  getMediaItems,
-  isOutboundMediaType,
-  normaliseOutboundType,
-  readSendRefusal,
-} from '../../utils/mediaRef';
+import { sendMessageCopies, targetFromChat, readCurrentUser } from '../../services/messageCopies';
 import { resolveDisplayName as resolveCanonicalName } from '../../services/contactNameStore';
 import AppSearchBar from '../../components/AppSearchBar';
 // 1-1 avatar = same rule as the chat list: photo, else the first letter of the
@@ -144,9 +133,6 @@ const showToast = (msg) => {
   else Alert.alert('', msg);
 };
 
-// Per-message ack wait in the ordered forward send; past it the outbox resends.
-const FORWARD_ACK_TIMEOUT_MS = 3000;
-
 export default function ForwardMessageScreen({ navigation, route }) {
   const { messageIds = [], messages = [] } = route.params || {};
   const { theme, isDarkMode } = useTheme();
@@ -245,222 +231,20 @@ export default function ForwardMessageScreen({ navigation, route }) {
         return;
       }
 
-      const userInfoRaw = await AsyncStorage.getItem('userInfo');
-      const userInfo = userInfoRaw ? JSON.parse(userInfoRaw) : {};
-      const currentUserId = userInfo?._id || userInfo?.id || '';
-      const currentUserName = userInfo?.fullName || userInfo?.name || '';
+      const user = await readCurrentUser();
+      const currentUserId = user.id;
 
       // Mark forward timestamp
       setForwardTimestamp();
 
-      // Chronological order (WhatsApp): selection order is tap order, but the
-      // forwarded copies must read top-to-bottom like the source chat.
-      const msgTime = (m) => {
-        const t = m?.timestamp ?? m?.createdAt;
-        const n = typeof t === 'number' ? t : Date.parse(t);
-        return Number.isFinite(n) ? n : 0;
-      };
-      const orderedMessages = [...messages].sort((a, b) => msgTime(a) - msgTime(b));
-
-      // Strictly increasing clock per forwarded copy: same-millisecond
-      // timestamps made the batch sort unstably and look like twins to the
-      // exact-timestamp dedup.
-      const baseTs = Date.now();
-      let seqOffset = 0;
-      const localRows = [];
-      // Per destination chat, the ordered emits (sent after navigation).
-      const sendQueues = [];
-
-      // Send each message to each selected chat as a NEW message
-      let sentCount = 0;
-      // Media with nothing the server can point at (own upload that never
-      // finished: no server mediaId and only a local file path).
-      let unforwardableCount = 0;
-      for (const chatId of selectedReceivers) {
-        const chat = allChats.find(c => getChatId(c) === chatId);
-        if (!chat) continue;
-
-        // Same group test the list/render use — a row that only carries
-        // `isGroup` (realtime/SQLite rows do) must not be sent down the 1-1 path.
-        const isGroup = chat?.chatType === 'group' || chat?.isGroup;
-        const receiverId = isGroup ? null : (chat?.peerUser?._id || chatId);
-        const groupId = isGroup ? (chat.groupId || chat.group?._id || chatId) : null;
-
-        // Generate the correct chatId for cache (same logic as useChatLogic)
-        const chatIdForCache = isGroup
-          ? (chat.groupId || chat.group?._id || chat._id || chat.chatId)
-          : `u_${[String(currentUserId), String(chat?.peerUser?._id || 'unknown')].sort().join('_')}`;
-
-        const queue = [];
-        sendQueues.push(queue);
-        for (const msg of orderedMessages) {
-          const tempId = `temp_fwd_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-          const timestamp = new Date(baseTs + seqOffset++).toISOString();
-
-          const sendEvent = isGroup ? 'group:message:send' : 'message:send';
-
-          // A media forward must carry the server's media reference (24-hex
-          // mediaId, or mediaItems[] for an album) — the server refuses a media
-          // message without one (MEDIA_REF_REQUIRED). The bare mediaUrl it used
-          // to send could even be this device's file:// path.
-          const isMedia = isOutboundMediaType(msg.type);
-          const mediaRef = isMedia ? buildForwardMediaRef(msg) : null;
-          if (isMedia && !mediaRef.ok) {
-            unforwardableCount++;
-            continue;
-          }
-          const { messageType: refType, ...mediaWire } = mediaRef?.fields || {};
-          const wireType = isMedia ? (refType || normaliseOutboundType(msg.type)) : (msg.type || 'text');
-          const mediaFields = isMedia
-            ? mediaWire
-            : { mediaUrl: msg.mediaUrl || '', mediaMeta: msg.mediaMeta || {} };
-
-          // The ORIGINAL sender (not the forwarder). The server sets the canonical
-          // forwardedFrom and echoes it back; we never claim the current user as
-          // the original sender. Use the source message's sender if we have it.
-          // Only a real Mongo ObjectId may go on the wire — the backend persists
-          // it as an ObjectId ref, so a tempId/UUID must degrade to null.
-          const rawOriginalSender = msg?.forwardedFrom || msg?.senderId || null;
-          const originalSender = (rawOriginalSender && /^[a-f0-9]{24}$/i.test(String(rawOriginalSender)))
-            ? String(rawOriginalSender)
-            : null;
-
-          const sendPayload = isGroup
-            ? {
-                groupId,
-                text: msg.text || '',
-                messageType: wireType,
-                ...mediaFields,
-                isForwarded: true,
-                // Original-sender ref (when known) so the server can persist the
-                // canonical forwardedFrom and every receiver renders the label.
-                ...(originalSender ? { forwardedFrom: originalSender } : {}),
-                tempId,
-                // Explicit idempotency key (tempId is only the legacy alias):
-                // the server dedupes on (chatId, clientMessageId), so a retry
-                // or outbox replay can never create a duplicate forward.
-                clientMessageId: tempId,
-                clientId: tempId,
-                senderId: currentUserId,
-                senderName: currentUserName,
-                createdAt: timestamp,
-              }
-            : {
-                receiverId,
-                messageType: wireType,
-                chatType: 'private',
-                text: msg.text || '',
-                ...mediaFields,
-                isForwarded: true,
-                ...(originalSender ? { forwardedFrom: originalSender } : {}),
-                chatId: chatIdForCache,
-                senderId: currentUserId,
-                senderName: currentUserName,
-                tempId,
-                clientMessageId: tempId,
-                clientId: tempId,
-                createdAt: timestamp,
-              };
-
-          // Optimistically add to cache for instant UI update
-          const optimisticMessage = {
-            id: tempId,
-            tempId,
-            clientMessageId: tempId,
-            text: msg.text || '',
-            type: msg.type || 'text',
-            mediaUrl: msg.mediaUrl || '',
-            mediaMeta: msg.mediaMeta || {},
-            // The bubble keeps the source row's local media (instant preview);
-            // the ids are the server's, so a later reconcile matches them.
-            ...(mediaWire.mediaId ? { mediaId: mediaWire.mediaId } : {}),
-            ...(mediaWire.mediaItems ? {
-              mediaItems: getMediaItems(msg),
-              mediaGroupId: mediaWire.mediaGroupId,
-            } : {}),
-            senderId: currentUserId,
-            senderName: currentUserName,
-            chatId: chatIdForCache,
-            timestamp: new Date(timestamp).getTime(),
-            createdAt: timestamp,
-            // Honest clock until the server ack — the premature 'sent' lied
-            // whenever the emit was dropped (and forwards had no retry path).
-            status: 'sending',
-            isForwarded: true,
-            // Original sender if known; never the current user (the forwarder).
-            // The server echoes the canonical forwardedFrom on the real message.
-            ...(originalSender ? { forwardedFrom: originalSender } : {}),
-            senderType: 'self',
-          };
-          ChatCache.addMessage(chatIdForCache, optimisticMessage);
-
-          // Local-first durability: the row used to live ONLY in the in-memory
-          // cache — opening the destination chat re-read SQLite (which had
-          // nothing) and the forward vanished until the next sync round, and
-          // an app kill lost it entirely. Rows are persisted below in ONE
-          // transaction, plus a durable outbox row each so a dropped emit
-          // auto-resends (server dedupes on clientMessageId, so the
-          // socket/outbox race can't duplicate).
-          localRows.push({ ...optimisticMessage, synced: false });
-          queue.push({
-            event: sendEvent,
-            payload: sendPayload,
-            tempId,
-            chatId: chatIdForCache,
-            outbox: { clientMessageId: tempId, chatId: chatIdForCache, payload: sendPayload },
-          });
-
-          sentCount++;
-        }
-      }
-
-      // Everything below runs OFF the navigation path (WhatsApp closes the
-      // picker instantly). The destination chat paints these rows from
-      // ChatCache and its SQLite refresh keeps tempId rows the DB doesn't have
-      // yet, so nothing blinks.
-      //
-      // Emits go one at a time per chat, each waiting for its ack: the server
-      // stamps order on arrival and processes concurrent sends in parallel, so
-      // a burst reached receivers shuffled. Chats run in parallel. A timed-out
-      // ack just moves on — the outbox row (enqueued right after each emit, as
-      // before) resends it.
-      (async () => {
-        try { await ChatDatabase.upsertMessages(localRows); } catch (_) {}
-      })();
-      // A terminal refusal (MEDIA_REF_REQUIRED / MEDIA_ACCESS_DENIED /
-      // MEDIA_UNAVAILABLE, or retryable:false) can never succeed on replay:
-      // show the bubble as failed and drop its outbox row, instead of a clock
-      // icon that the outbox re-sends forever.
-      const markRefused = (item) => {
-        ChatDatabase.outboxRemove(item.tempId, { acked: false }).catch(() => {});
-        ChatDatabase.updateMessageStatus(item.tempId, 'failed').catch(() => {});
-        try { ChatCache.updateMessage(item.chatId, item.tempId, { status: 'failed' }); } catch (_) {}
-        DeviceEventEmitter.emit('chat:thread:update', { chatId: item.chatId });
-      };
-      const emitInOrder = async (queue) => {
-        for (const item of queue) {
-          await new Promise((resolve) => {
-            const timer = setTimeout(resolve, FORWARD_ACK_TIMEOUT_MS);
-            // Durable copy first, so a refusal that beats the enqueue can't
-            // leave a row behind for the outbox to replay.
-            const enqueued = ChatDatabase.outboxEnqueue({ ...item.outbox, notBefore: Date.now() + 4000 })
-              .then(() => OutboxWorker.wake())
-              .catch(() => {});
-            socket.emit(item.event, item.payload, (ack) => {
-              clearTimeout(timer);
-              const refusal = readSendRefusal(ack);
-              if (refusal) {
-                console.warn('[Forward] send refused:', {
-                  code: refusal.code, message: refusal.message, retryable: refusal.retryable,
-                });
-                if (refusal.terminal) enqueued.then(() => markRefused(item));
-              }
-              resolve();
-            });
-          });
-        }
-      };
-      sendQueues.forEach((queue) => { emitInOrder(queue).catch(() => {}); });
+      // One shared path for Forward and multi-chat Share (services/messageCopies):
+      // optimistic rows + durable outbox + ordered emits, media by server ref.
+      const targets = selectedReceivers
+        .map((chatId) => targetFromChat(allChats.find((c) => getChatId(c) === chatId), currentUserId))
+        .filter(Boolean);
+      const { sentCount, unforwardableCount } = await sendMessageCopies({
+        targets, messages, forwarded: true, user,
+      });
 
       if (unforwardableCount > 0) {
         showToast(unforwardableCount === 1

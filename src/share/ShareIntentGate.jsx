@@ -1,11 +1,21 @@
-import { useEffect, useRef } from 'react';
-import { AppState, Platform } from 'react-native';
-import { ShareIntentModule, useShareIntentContext } from 'expo-share-intent';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { AppState, Platform, StyleSheet, View } from 'react-native';
+import { ShareIntentModule } from 'expo-share-intent';
 import * as Linking from 'expo-linking';
 
 import { navigationRef } from '../Redux/Services/navigationService';
+import { useTheme } from '../contexts/ThemeContext';
 import { getStoredSession } from '../services/sessionManager';
 import { normalizeShare } from './ShareManager';
+import { loadShareInboxBasics } from './shareInboxPrefetch';
+import {
+  claimShare,
+  discardShare,
+  installShareIntentInbox,
+  peekShare,
+  pullPendingShare,
+  subscribeShare,
+} from './shareIntentInbox';
 
 /**
  * ShareIntentGate — routes an incoming OS share into the app.
@@ -33,6 +43,20 @@ const BOOTING_ROUTES = new Set(['Splash', 'Permissions', 'SyncScreen']);
 const WAIT_INTERVAL_MS = 150;
 const WAIT_TICKS = 400; // 60s
 
+// How long the cover may wait for a share the native side promised
+// (hasShareIntent) but never delivered — never leave the app blanked.
+const COVER_MAX_WAIT_MS = 2500;
+const COVER_HARD_MAX_MS = 8000;
+
+const nativeHasPendingShare = () => {
+  if (Platform.OS !== 'android') return false;
+  try { return Boolean(ShareIntentModule?.hasShareIntent?.('')); } catch { return false; }
+};
+
+const currentRouteName = () => {
+  try { return navigationRef.isReady() ? navigationRef.getCurrentRoute()?.name : null; } catch { return null; }
+};
+
 const isBootingRoute = () => {
   try {
     return BOOTING_ROUTES.has(navigationRef.getCurrentRoute()?.name);
@@ -42,7 +66,66 @@ const isBootingRoute = () => {
 };
 
 export default function ShareIntentGate() {
-  const { hasShareIntent, shareIntent, resetShareIntent } = useShareIntentContext();
+  // The share comes from the module-level inbox, NOT from expo-share-intent's
+  // React context: a share that lands while React swaps roots (new activity,
+  // process alive) used to be delivered to the dying root's provider and lost.
+  // See shareIntentInbox.js. The library's ShareIntentProvider stays mounted in
+  // App.js only to drive the native reads (mount / foreground / iOS url).
+  const pending = useSyncExternalStore(subscribeShare, peekShare, peekShare);
+  const pendingId = pending ? pending.id : 0;
+  const { theme } = useTheme();
+
+  // COVER: while a share is on its way to ShareInbox, hide the chat list that
+  // the app paints first. Without it the user saw the chat list for a moment
+  // and then the picker pushed over it. Armed from the very first render when
+  // native says a share is waiting (before the JS event even arrives), or as
+  // soon as one lands in the inbox; dropped once ShareInbox is on screen, the
+  // share is dropped, or a promised share never shows up. Never drawn over the
+  // boot screens (Splash / Permissions / Sync) — those must stay usable.
+  const [coverArmed, setCoverArmed] = useState(nativeHasPendingShare);
+  const [routeName, setRouteName] = useState(currentRouteName);
+  useEffect(() => {
+    const update = () => setRouteName(currentRouteName());
+    update();
+    const unsub = navigationRef.addListener?.('state', update);
+    return () => { if (typeof unsub === 'function') unsub(); };
+  }, []);
+  useEffect(() => {
+    if (!pendingId) return;
+    setCoverArmed(true);
+    // Warm the picker's data while the cover is up, so ShareInbox lays out its
+    // sections once instead of jumping when "Frequently contacted" arrives.
+    loadShareInboxBasics();
+  }, [pendingId]);
+  useEffect(() => {
+    if (routeName === 'ShareInbox') setCoverArmed(false);
+  }, [routeName]);
+  useEffect(() => {
+    if (!coverArmed || pendingId) return undefined;
+    // Armed by the native hint but nothing in the inbox yet: give it a moment.
+    const t = setTimeout(() => { if (!peekShare()) setCoverArmed(false); }, COVER_MAX_WAIT_MS);
+    return () => clearTimeout(t);
+  }, [coverArmed, pendingId]);
+  useEffect(() => {
+    if (!coverArmed) return undefined;
+    // Hard ceiling: whatever goes wrong, never leave the app blanked.
+    const t = setTimeout(() => setCoverArmed(false), COVER_HARD_MAX_MS);
+    return () => clearTimeout(t);
+  }, [coverArmed]);
+  const showCover = coverArmed && routeName !== 'ShareInbox' && !BOOTING_ROUTES.has(routeName || 'Splash');
+
+  // Android: on mount (a brand-new root) and on every foreground, ask native for
+  // a share it may still be holding. Covers the case where the library's own
+  // read fired in the old root before this gate existed.
+  useEffect(() => {
+    installShareIntentInbox();
+    if (Platform.OS !== 'android') return undefined;
+    pullPendingShare();
+    const sub = AppState.addEventListener('change', (next) => {
+      if (next === 'active') pullPendingShare();
+    });
+    return () => sub?.remove?.();
+  }, []);
 
   // iOS ONLY — re-arm the native read on EVERY share.
   //
@@ -86,52 +169,26 @@ export default function ShareIntentGate() {
 
   const handlingRef = useRef(false);
   const unmountedRef = useRef(false);
-
-  // expo-share-intent hands back a NEW `resetShareIntent` identity on every
-  // render (useShareIntent.js defines it inline, with no useCallback) and the
-  // provider's value is a fresh object literal. Held in refs instead of listed as
-  // effect deps: as dependencies they re-ran this effect on every render, whose
-  // cleanup cancelled the in-flight handler while `handlingRef` blocked a fresh
-  // attempt — so on Android, where a cold start re-renders constantly, the share
-  // was cancelled forever and ShareInbox never appeared. iOS only survived
-  // because a warm app gave it a quiet window.
-  const shareIntentRef = useRef(shareIntent);
-  shareIntentRef.current = shareIntent;
-  const resetShareIntentRef = useRef(resetShareIntent);
-  resetShareIntentRef.current = resetShareIntent;
+  // Re-runs the handler for a share that arrived while another was in flight.
+  const [kick, setKick] = useState(0);
 
   // Cancel in-flight work on UNMOUNT ONLY — never on a re-render.
   useEffect(() => () => { unmountedRef.current = true; }, []);
 
-  // A CONTENT-derived key, not the object identity. `hasShareIntent` alone is
-  // not enough to re-trigger: it stays true across back-to-back shares, so a
-  // second share never re-ran the effect and simply left the user on the chat
-  // list. The raw `shareIntent` object can't be used either — its identity
-  // changes every render (see above). This string is stable per share and
-  // changes only when genuinely new content arrives.
-  const shareKey = shareIntent
-    ? [
-        ...(Array.isArray(shareIntent.files) ? shareIntent.files : []).map(
-          (f) => f?.path || f?.contentUri || f?.fileName || '',
-        ),
-        shareIntent.text || '',
-        shareIntent.webUrl || '',
-      ].join('|')
-    : '';
-
   useEffect(() => {
-    if (!hasShareIntent || !shareKey || handlingRef.current) return;
+    if (!pendingId || handlingRef.current) return;
+    const entry = peekShare();
+    if (!entry || entry.id !== pendingId) return;
     handlingRef.current = true;
-
-    const shareIntent = shareIntentRef.current;
-    const resetShareIntent = (...args) => resetShareIntentRef.current?.(...args);
 
     (async () => {
       try {
+        const shareIntent = entry.intent;
         const payload = normalizeShare(shareIntent);
 
         console.log('[SHARE] intent received', {
           platform: Platform.OS,
+          id: entry.id,
           files: payload.files.length,
           text: payload.text ? `${payload.text.slice(0, 40)}…` : undefined,
           firstUri: payload.files[0]?.file?.uri,
@@ -143,7 +200,8 @@ export default function ShareIntentGate() {
         // Nothing usable came through — clear and bail.
         if (!payload.files.length && !payload.text) {
           console.warn('[SHARE] dropped: no usable files or text', shareIntent);
-          resetShareIntent();
+          discardShare(entry.id);
+          if (!unmountedRef.current) setCoverArmed(false);
           return;
         }
 
@@ -164,18 +222,19 @@ export default function ShareIntentGate() {
           // eslint-disable-next-line no-await-in-loop
           await new Promise((r) => setTimeout(r, WAIT_INTERVAL_MS));
           waited += WAIT_INTERVAL_MS;
+          // Unmounted mid-wait (root swap): leave the share in the inbox for the
+          // gate of the new root.
           if (unmountedRef.current) return;
         }
-        if (unmountedRef.current || !navigationRef.isReady() || isBootingRoute()) {
+        if (unmountedRef.current) return;
+        if (!navigationRef.isReady() || isBootingRoute()) {
           console.warn('[SHARE] dropped: navigation never settled', {
             waitedMs: waited,
             ready: navigationRef.isReady(),
             route: navigationRef.isReady() ? navigationRef.getCurrentRoute()?.name : null,
           });
-          // Clear the library's state even on the give-up path. Leaving it set
-          // pins hasShareIntent true, and a stale intent that can never be
-          // handled would otherwise sit there poisoning the gate.
-          if (!unmountedRef.current) resetShareIntent();
+          discardShare(entry.id);
+          if (!unmountedRef.current) setCoverArmed(false);
           return;
         }
         console.log('[SHARE] navigation settled', {
@@ -187,26 +246,45 @@ export default function ShareIntentGate() {
         const authed = !!(session?.userInfo && session?.accessToken);
         if (unmountedRef.current) return;
 
+        // Claim only now, right before acting: if another gate (the other root)
+        // already took it, or a newer share replaced it, do nothing.
+        if (!claimShare(entry.id)) return;
+
         if (!authed) {
+          setCoverArmed(false);
           console.warn('[SHARE] dropped: not authenticated → UserAgree');
           navigationRef.navigate('UserAgree');
-          resetShareIntent();
           return;
         }
 
         console.log('[SHARE] → ShareInbox', { files: payload.files.length });
         navigationRef.navigate('ShareInbox', { share: payload });
-        // Clear so returning to the app later doesn't replay the same share.
-        resetShareIntent();
       } finally {
-        // Allow the next distinct share to be handled.
         handlingRef.current = false;
+        // A newer share may have arrived while this one was in flight; the
+        // effect below re-runs on its id, but it was blocked by handlingRef.
+        // Nudge subscribers so it gets picked up.
+        const next = peekShare();
+        if (!unmountedRef.current && next && next.id !== entry.id) {
+          setTimeout(() => { if (!unmountedRef.current) setKick((k) => k + 1); }, 0);
+        }
       }
     })();
-    // Deps: primitives ONLY (a boolean + a content-derived string). The
-    // shareIntent object and resetShareIntent are read through refs above,
-    // precisely so their per-render identity can't restart-and-cancel this.
-  }, [hasShareIntent, shareKey]);
+  }, [pendingId, kick]);
 
-  return null;
+  if (!showCover) return null;
+  return (
+    <View
+      pointerEvents="auto"
+      style={[styles.cover, { backgroundColor: theme?.colors?.background || '#FFFFFF' }]}
+    />
+  );
 }
+
+const styles = StyleSheet.create({
+  cover: {
+    ...StyleSheet.absoluteFillObject,
+    zIndex: 1000,
+    elevation: 1000,
+  },
+});

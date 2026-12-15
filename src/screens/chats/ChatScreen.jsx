@@ -81,6 +81,7 @@ import StatusReplyPreview from '../../components/StatusReplyPreview';
 import StatusUnavailableModal from '../../components/StatusUnavailableModal';
 import { showMediaUnavailable, subscribeMediaUnavailable } from '../../utils/mediaUnavailableBus';
 import { isServerMediaId, unavailableReasonText } from '../../utils/mediaRef';
+import { registerShareFanout } from '../../services/shareFanout';
 import { isInWhatsappMediaFolder, whatsappMediaFileExists } from '../../utils/whatsappMediaFolders';
 import { AppState as RNAppState } from 'react-native';
 import { statusServices } from '../../Redux/Services/Status/Status.Services';
@@ -2935,8 +2936,17 @@ export default function ChatScreen({ navigation, route }) {
             } catch (_) { /* */ }
             continue;
           }
+          // Multi-chat Share: the other chosen chats get the SAME uploaded file
+          // once this upload finishes (services/shareFanout). Registered under
+          // the bubble's tempId BEFORE the upload so a fast upload can't beat it.
+          const fanout = Array.isArray(share.fanout) ? share.fanout : [];
+          const tempId = `temp_media_${Date.now()}_${Math.random()}`;
+          if (fanout.length) {
+            // eslint-disable-next-line no-await-in-loop
+            await registerShareFanout(tempId, fanout).catch(() => {});
+          }
           // eslint-disable-next-line no-await-in-loop
-          await sendMedia({ file: item.file, type: item.type }).catch(() => {});
+          await sendMedia({ file: item.file, type: item.type }, { tempId }).catch(() => {});
         }
 
         // A text/URL share (sharing a link from a browser) carries no files —

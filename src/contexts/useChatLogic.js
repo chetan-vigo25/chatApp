@@ -182,6 +182,26 @@ const MEDIA_UPLOAD_TIMEOUT_MS = 30000;
 // true across every instance, no matter how often the UI remounts.
 const globalActiveMediaUploads = new Set();
 let globalMediaFlushInFlight = false;
+// tempId → ms when sendMedia STARTED preparing it. Between painting the
+// optimistic bubble and registering the upload (globalActiveMediaUploads / the
+// durable queue) sendMedia awaits SQLite, the queue persist and media/exists —
+// seconds under write-lock contention. Nothing owned the bubble in that window,
+// so reconcileStaleSendingMedia (1.2s after a chat opens — exactly when a SHARE
+// starts its send) took it for an orphan and painted "Failed • Tap to retry",
+// and the upload then finished and flipped it to sent a moment later.
+const globalPreparingMediaSends = new Map();
+const PREPARING_MEDIA_TTL_MS = 120000;
+// reconcileStaleSendingMedia only touches bubbles older than this.
+const STALE_SENDING_MEDIA_MIN_AGE_MS = 60000;
+const isPreparingMediaSend = (tempId) => {
+  const at = globalPreparingMediaSends.get(tempId);
+  if (!at) return false;
+  if (Date.now() - at > PREPARING_MEDIA_TTL_MS) {
+    globalPreparingMediaSends.delete(tempId);
+    return false;
+  }
+  return true;
+};
 
 const normalizeId = (value) => {
   if (value == null) return null;
@@ -820,6 +840,9 @@ export default function useChatLogic({ navigation, route }) {
   // a scary Retry for media that is already safely on the server.
   const pendingMediaEmitRef = useRef({});
   const mediaReemitTriedRef = useRef(new Set());
+  // tempIds whose text send has a durable outbox row: a NON-terminal refusal
+  // on those is retried by OutboxWorker, so the bubble keeps its clock.
+  const outboxBackedRef = useRef(new Set());
   const flushQueuedMediaUploadsRef = useRef(async () => {});
   // Rebuilds the "sending" bubble for any still-queued media/album upload on chat
   // open — the durable AsyncStorage upload queue (NOT the lock-contended SQLite
@@ -967,8 +990,9 @@ export default function useChatLogic({ navigation, route }) {
   //
   // Declared up here (not next to sendMedia) so the reconciliation on the chat
   // read path can call it too — that runs long before sendMedia is defined.
-  const markMediaFailed = useCallback((tempId) => {
+  const markMediaFailed = useCallback((tempId, why = 'unknown') => {
     if (!tempId) return;
+    console.warn('[FAILED-TRACE] markMediaFailed', { tempId, why });
     setAllMessages((prev) => prev.map((m) => (m.tempId === tempId ? { ...m, status: 'failed' } : m)));
     setUploadProgress((prev) => ({ ...prev, [tempId]: 0 }));
     try {
@@ -3665,7 +3689,13 @@ export default function useChatLogic({ navigation, route }) {
 
         const enrichedRaw = dbRegular.map(msg => {
           let status = msg.status;
-          if ((status === 'sending' || status === 'uploaded') && msg.serverMessageId && msg.synced) {
+          // Only a SERVER id proves the server stored it. The media pipeline
+          // stamps its own client-minted `msg_…` id (and synced) before the ack,
+          // which turned a refused or unacked send into a lying ✓ on every
+          // refresh — and the delivery watchdog then skipped its re-emit.
+          const sid = String(msg.serverMessageId || '');
+          const serverProof = Boolean(sid) && !/^(msg_|temp_)/i.test(sid);
+          if ((status === 'sending' || status === 'uploaded') && msg.synced && (serverProof || Number(msg.seq) > 0)) {
             status = 'sent';
           }
 
@@ -7182,6 +7212,7 @@ export default function useChatLogic({ navigation, route }) {
     // overrides the T-A-12 "already accepted" guard (fooled by the media
     // pipeline's client-minted msg_ id); only a real server seq still wins.
     const forceFailed = normalizedStatus === 'failed' && serverData?.refused === true;
+    if (normalizedStatus === 'failed') console.warn('[FAILED-TRACE] updateMessageStatus', { tempId, forced: forceFailed });
     const serverMessageId = forceFailed ? null : (serverData?.messageId || serverData?._id);
     // Server-allocated per-chat seq from the send ack — kept on the row so this
     // device's own messages are never seq-less (see acknowledgeMessage).
@@ -7238,11 +7269,16 @@ export default function useChatLogic({ navigation, route }) {
             nextStatus = m.status;
           }
         } else if (forceFailed && !STATUS_OWNED_BY_HANDLERS.has(m.status)) {
-          nextStatus = Number(m.seq) > 0 ? m.status : 'failed';
+          // Only real server proof outranks a refusal: a seq, or a server id
+          // (the media pipeline's own `msg_…` id proves nothing).
+          const sidF = String(m.serverMessageId || '');
+          const realIdF = m.synced && sidF && !/^(msg_|temp_)/i.test(sidF);
+          nextStatus = (Number(m.seq) > 0 || realIdF) ? m.status : 'failed';
         } else if (!STATUS_OWNED_BY_HANDLERS.has(m.status)) {
           // T-A-12: a late 'failed' (duplicate path, rejected socket ack while the
           // REST outbox succeeded) must not downgrade a row the server accepted.
-          const hasProof = Boolean((m.serverMessageId && m.synced) || Number(m.seq) > 0);
+          const sidP = String(m.serverMessageId || '');
+          const hasProof = Boolean((sidP && !/^(msg_|temp_)/i.test(sidP) && m.synced) || Number(m.seq) > 0);
           nextStatus = mergeStatus(m.status, 'failed', { hasServerProof: hasProof });
         }
 
@@ -7271,7 +7307,9 @@ export default function useChatLogic({ navigation, route }) {
       const cached = cid ? (ChatCache.getMessages(cid) || []).find((m) => keys.some((k) => (
         String(m.id || '') === k || String(m.serverMessageId || '') === k || String(m.tempId || '') === k
       ))) : null;
-      if (cached && forceFailed && !(Number(cached.seq) > 0)) {
+      const cachedSid = String(cached?.serverMessageId || '');
+      const cachedRealId = Boolean(cached?.synced && cachedSid && !/^(msg_|temp_)/i.test(cachedSid));
+      if (cached && forceFailed && !(Number(cached.seq) > 0) && !cachedRealId) {
         ChatCache.updateMessage(cid, cached.id, { status: 'failed' });
       } else if (cached && effectiveStatus !== 'failed' && !STATUS_OWNED_BY_HANDLERS.has(cached.status)
         && getMessageStatusPriority(effectiveStatus) >= getMessageStatusPriority(cached.status)) {
@@ -7436,8 +7474,26 @@ export default function useChatLogic({ navigation, route }) {
               delete pendingMediaEmitRef.current[tempId];
               mediaReemitTriedRef.current.add(tempId);
             }
-            updateMessageStatus(tempId, 'failed', refusal?.terminal ? { refused: true } : null);
-            return reject(new Error(response.message || 'send failed'));
+            // A RETRYABLE refusal is not a failure yet when something resends it
+            // on its own: the media delivery watchdog re-emits once, a text's
+            // outbox row is replayed. Showing "Failed • Tap to retry" there
+            // flashed a Retry that turned into a tick a moment later (share
+            // into a chat). Only a terminal refusal, or one with no automatic
+            // retry left, goes red.
+            const autoRetry = !refusal?.terminal && (
+              (Boolean(pendingMediaEmitRef.current[tempId]) && !mediaReemitTriedRef.current.has(tempId))
+              || outboxBackedRef.current.has(tempId)
+            );
+            if (autoRetry) {
+              updateMessageStatus(tempId, 'sending');
+            } else {
+              // The server said no to THIS emit and nothing will resend it: that
+              // is final, even when the row already looks uploaded/✓ locally.
+              updateMessageStatus(tempId, 'failed', { refused: true });
+            }
+            const refusedErr = new Error(response.message || 'send failed');
+            refusedErr.autoRetry = autoRetry; // callers must not paint it failed
+            return reject(refusedErr);
           } else {
             reconcile(response);
             const serverMessageId = response?.messageId || response?._id;
@@ -7692,6 +7748,7 @@ export default function useChatLogic({ navigation, route }) {
                 }
               : {}),
           };
+      outboxBackedRef.current.add(tempId);
       ChatDatabase.outboxEnqueue({
         clientMessageId: tempId,
         chatId: chatIdRef.current,
@@ -7711,7 +7768,7 @@ export default function useChatLogic({ navigation, route }) {
 
     sendMessageViaSocket(payload, tempId).catch((error) => {
       console.error("Send message failed:", error);
-      updateMessageStatus(tempId, 'failed');
+      if (!error?.autoRetry) updateMessageStatus(tempId, 'failed');
     });
   }, [text, replyTarget, chatData.peerUser, sendTypingStatus, updateMessageStatus, checkAndReconnectSocket, isLocalTyping, markUserOnline, onLocalOutgoingMessage, sendMessageViaSocket, refreshMessagesFromDB]);
 
@@ -9499,6 +9556,7 @@ export default function useChatLogic({ navigation, route }) {
       ? ''
       : String(options?.caption || mediaObj?.caption || '').trim();
     const tempId = options?.tempId || `temp_media_${Date.now()}_${Math.random()}`;
+    globalPreparingMediaSends.set(tempId, Date.now());
     const timestamp = options?.createdAt || new Date().toISOString();
     const localSourceUri = normalizeUri(file.uri);
     const shouldInsertLocal = !options?.skipLocalInsert;
@@ -9726,6 +9784,7 @@ export default function useChatLogic({ navigation, route }) {
     }
     activeMediaUploadTempIdsRef.current.add(tempId);
     globalActiveMediaUploads.add(tempId);
+    globalPreparingMediaSends.delete(tempId); // the upload tracker owns it now
 
     // Pause/cancel support: aborting this controller kills the direct XHR
     // upload; the chunked path polls the registry between chunks instead.
@@ -9991,6 +10050,22 @@ export default function useChatLogic({ navigation, route }) {
       await sendMessageViaSocket({ ...messagePayload, tempId }, tempId).catch((err) => {
         console.warn('media socket ack failed', err?.message || err);
       });
+      // The server now holds this file. Multi-chat Share (services/shareFanout)
+      // waits for this to send the SAME mediaId to the other chosen chats —
+      // whichever path finished the upload (first try, queue, retry).
+      if (!isViewOnceSend) {
+        DeviceEventEmitter.emit('chat:media:uploaded', {
+          tempId,
+          chatId: chatIdRef.current,
+          messageType: normalizedCategory,
+          text: isVisualMediaType(normalizedCategory) ? caption : (uploadFile.name || file.name || ''),
+          mediaId,
+          mediaUrl: uploadedPreviewUrl,
+          mediaThumbnailUrl: uploadedThumbnailUrl,
+          mediaMeta,
+          localUri: uploadedLocalUri || null,
+        });
+      }
 
       const queue = [...(queuedMediaUploadsRef.current || [])].filter((item) => item?.tempId !== tempId);
       queuedMediaUploadsRef.current = queue;
@@ -10201,6 +10276,7 @@ export default function useChatLogic({ navigation, route }) {
             );
             if (stillQueued) return m;
             if (m.status === 'sending' || m.status === 'uploading') {
+              console.warn('[FAILED-TRACE] media watchdog', { tempId, status: m.status, mediaId: String(m.mediaId || ''), stashed: Boolean(pendingMediaEmitRef.current[tempId]) });
               changed = true;
               return { ...m, status: 'failed' };
             }
@@ -11153,7 +11229,14 @@ export default function useChatLogic({ navigation, route }) {
         // row owns this bubble — the normal pipeline will finish it.
         if (queuedIds.has(tempId)
           || globalActiveMediaUploads.has(tempId)
-          || activeMediaUploadTempIdsRef.current.has(tempId)) continue;
+          || activeMediaUploadTempIdsRef.current.has(tempId)
+          || isPreparingMediaSend(tempId)) continue;
+        // This heals ORPHANS left by an earlier session / remount. A bubble
+        // created moments ago belongs to a send that is still running in this
+        // JS session (the 12s delivery watchdog owns its failure); calling it
+        // failed here was the "share → Failed • Tap to retry → sent" flash.
+        const createdMs = Number(row.timestamp) || Date.parse(row.createdAt || '') || 0;
+        if (createdMs && Date.now() - createdMs < STALE_SENDING_MEDIA_MIN_AGE_MS) continue;
         const items = Array.isArray(row.mediaItems) && row.mediaItems.length ? row.mediaItems : null;
         const allUploaded = items
           ? items.every((it) => isRealMediaId(it?.mediaId))
@@ -11194,6 +11277,7 @@ export default function useChatLogic({ navigation, route }) {
           // eslint-disable-next-line no-await-in-loop
           await sendMessageViaSocket({ ...healPayload, tempId }, tempId).catch(() => {});
         } else {
+          console.warn('[FAILED-TRACE] reconcileStaleSendingMedia', { tempId, status: row.status, mediaId: String(row.mediaId || '') });
           setAllMessages((prev) => prev.map((m) => (
             m.tempId === tempId ? { ...m, status: 'failed' } : m
           )));

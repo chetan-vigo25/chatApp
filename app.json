@@ -162,6 +162,7 @@
       "./plugins/withCallFullScreen",
       "./plugins/withCallFcmService",
       "./plugins/withCallOnNewIntent",
+      "./plugins/withShareIntentReplayGuard",
       "./plugins/withNotifeeMavenRepo",
       "./plugins/withFirebaseNotificationMeta",
       "./plugins/withNotificationServiceExtension",

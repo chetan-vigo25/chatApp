@@ -24,6 +24,7 @@ import OutboxWorker from '../services/OutboxWorker';
 import { useLocationTracking } from '../hooks/useLocationTracking';
 import { useAppUsageTracking } from '../hooks/useAppUsageTracking';
 import mediaDownloadManager, { MEDIA_DOWNLOAD_STATUS } from '../services/MediaDownloadManager';
+import { startShareFanout } from '../services/shareFanout';
 import { shouldAutoDownloadNow, AUTO_DOWNLOAD_ENABLED } from '../services/autoDownloadSettings';
 import { setPeerIdentity, seedPeerIdentities } from '../services/contactNameStore';
 import { renderSystemMessage } from '../utils/systemMessage';
@@ -3018,6 +3019,9 @@ export function RealtimeChatProvider({ children }) {
   // immediately when something is enqueued).
   useEffect(() => {
     OutboxWorker.start();
+    // Multi-chat Share: copies to the other chosen chats go out when the
+    // first chat's upload finishes — must listen from boot (kill + relaunch).
+    startShareFanout();
     return () => OutboxWorker.stop();
   }, []);
 
