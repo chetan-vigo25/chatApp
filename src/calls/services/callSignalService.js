@@ -1,4 +1,4 @@
-import { Platform } from 'react-native';
+import { AppState, Platform } from 'react-native';
 import * as Location from 'expo-location';
 import * as Device from 'expo-device';
 import Constants from 'expo-constants';
@@ -143,6 +143,11 @@ export const ringCall = ({ callId, toUserIds, media, isGroup, groupName }) => ne
 
 // Who/why a call ended, for the server's CallTraces (same wire fields as web:
 // endCode / endTrigger / endSource ('user' | 'app_auto') / endMessage / appState).
+// AppState for traces. The server keeps only active|background|inactive|hidden|visible.
+const currentAppState = () => {
+  try { return AppState.currentState || null; } catch (_) { return null; }
+};
+
 const endFields = (cause) => {
   if (!cause) return {};
   const out = {};
@@ -206,7 +211,11 @@ const ensureAppSocket = async () => {
 
 export const rejectCallDetached = async ({ callId, callerId }) => {
   if (!callId) return;
-  rejectCallSignal({ callId, callerId });
+  // Decline on the ring notification with no CallProvider (headless).
+  rejectCallSignal({
+    callId, callerId,
+    cause: { code: 'user_decline', trigger: 'notification', source: 'user', appState: currentAppState() },
+  });
   await ensureAppSocket();
 };
 
@@ -226,7 +235,10 @@ export const flushPersistedDeclines = async () => {
   const { send } = selectDeclinesToSend(pending, { now: Date.now() });
   send.forEach(({ callId, callerId }) => {
     if (__DEV__) console.log('[CALL][APP] sending persisted native DECLINE', { callId });
-    rejectCallSignal({ callId, callerId });
+    rejectCallSignal({
+      callId, callerId,
+      cause: { code: 'user_decline', trigger: 'notification_replay', source: 'user', appState: currentAppState() },
+    });
   });
   if (send.length) await ensureAppSocket();
   return send.map((d) => String(d.callId));
@@ -286,14 +298,14 @@ export const endCallSignal = ({ callId, otherUserIds, cause }) => {
 // a push-woken device without a live socket uses the REST fallback.
 export const emitRinging = (callId) => {
   if (!callId) return;
-  emitSocketEvent('call:ringing', { callId: String(callId) });
+  emitSocketEvent('call:ringing', { callId: String(callId), appState: currentAppState() });
 };
 export const postRingingAck = async (callId) => {
   if (!callId) return;
   try {
     // Lazy: this runs inside the headless FCM handler — keep its import graph small.
     const { apiCall } = require('../../Config/Https');
-    await apiCall('post', 'user/call/ringing', { callId: String(callId) }, { silent: true });
+    await apiCall('post', 'user/call/ringing', { callId: String(callId), appState: currentAppState() }, { silent: true });
   } catch (_) { /* best-effort: the caller just stays on "Calling…" */ }
 };
 
@@ -339,13 +351,26 @@ export const syncCallState = ({ callId }) => new Promise((resolve) => {
  * Returns an unsubscribe. Re-call this whenever the socket (re)connects so a new
  * underlying instance keeps the listeners.
  */
+// Dev log only: call:prewarm / call:incoming carry the media-server JWT. Never
+// print tokens or signed URLs, even in dev (they land in logcat / Metro).
+const SECRET_KEY_RE = /token|secret|signature|password|authorization/i;
+const redactForLog = (payload) => {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return payload;
+  const out = {};
+  Object.keys(payload).forEach((k) => {
+    const v = payload[k];
+    out[k] = SECRET_KEY_RE.test(k) && v ? '[redacted]' : v;
+  });
+  return out;
+};
+
 export const registerCallSignalListeners = (handlers = {}) => {
   const socket = getSocket();
   if (!socket) return () => {};
   // Wrap each handler so every inbound server→client call event is logged with
   // its payload before the provider acts on it.
   const wrap = (evt, fn) => (payload) => {
-    if (__DEV__) console.log(`[CALL][APP][signal] ← ${evt}`, payload);
+    if (__DEV__) console.log(`[CALL][APP][signal] ← ${evt}`, redactForLog(payload));
     if (fn) fn(payload);
   };
   const map = {

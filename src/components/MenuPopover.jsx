@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useRef } from 'react';
 import {
   View,
   Text,
@@ -35,9 +35,21 @@ export const MENU_WIDTH = 224;     // between card minWidth 196 and maxWidth 280
 
 export const menuCardHeight = (count) => count * MENU_ROW_H + MENU_CARD_PAD;
 
+// The card opens UNDER the finger for a bubble near the bottom of the screen,
+// and the long-press's own lift could then land on a row — seen 2026-12-16:
+// a plain long-press on a scheduled message ran "Cancel schedule". Rows ignore
+// presses this soon after the menu opened.
+const OPEN_PRESS_GUARD_MS = 450;
+
 const MenuPopover = ({ visible, onClose, items = [], anchor, children }) => {
   const { theme, isDarkMode } = useTheme();
   const colors = theme.colors;
+  // Stamped during render (not in an effect, which runs after paint — a lift
+  // landing before it would see a stale stamp and pass the guard).
+  const openedAtRef = useRef(0);
+  const wasVisibleRef = useRef(false);
+  if (visible && !wasVisibleRef.current) openedAtRef.current = Date.now();
+  wasVisibleRef.current = !!visible;
 
   return (
     <Modal
@@ -76,6 +88,7 @@ const MenuPopover = ({ visible, onClose, items = [], anchor, children }) => {
                 // unmounting before the transition or the Android dim layer can
                 // outlive it and the next screen opens greyed out.
                 onPress={() => {
+                  if (Date.now() - openedAtRef.current < OPEN_PRESS_GUARD_MS) return;
                   onClose?.();
                   item.onPress?.();
                 }}

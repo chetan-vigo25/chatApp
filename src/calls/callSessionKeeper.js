@@ -1,4 +1,4 @@
-import { DeviceEventEmitter } from 'react-native';
+import { AppState, DeviceEventEmitter } from 'react-native';
 import nativeEngine from './native-engine/NativeCallEngine';
 import { isNativeCallEngine } from './engineSelector';
 import { CMD, EVT } from './engine/protocol';
@@ -120,7 +120,10 @@ const hangupDetached = () => {
       .map((p) => (p && p.id ? String(p.id) : null))
       .filter(Boolean);
     try {
-      endCallSignal({ callId: snap.signalId || snap.callId, otherUserIds });
+      endCallSignal({
+        callId: snap.signalId || snap.callId, otherUserIds,
+        cause: { code: 'user_hangup', trigger: 'ongoing_notification', source: 'user', appState: AppState.currentState || null },
+      });
     } catch (_) { /* best-effort — the server's disconnect grace is the backstop */ }
   }
   releaseDetachedCall();

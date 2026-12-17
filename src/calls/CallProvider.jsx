@@ -4243,7 +4243,10 @@ export const CallProvider = ({ children }) => {
       if (__DEV__) console.log('[CALL][APP] second call while ringing — not re-binding', { live: snap.signalId, incoming: payload?.callId });
       if (opts.skipNativeUi) {
         nativeCall.dismissIncoming(payload?.callId, payload?.uuid || opts.voipUuid || null, 3);
-        rejectCallSignal({ callId: payload?.callId || null, callerId });
+        rejectCallSignal({
+          callId: payload?.callId || null, callerId,
+          cause: { code: 'busy_ringing_other', trigger: 'system', source: 'app_auto', appState: AppState.currentState || null },
+        });
       }
       return;
     }
@@ -4378,7 +4381,10 @@ export const CallProvider = ({ children }) => {
       // for the live call must leave it alone) and reject for the caller.
       if (opts.skipNativeUi && isDifferentCall(snap, payload?.callId)) {
         nativeCall.dismissIncoming(payload?.callId, payload?.uuid || opts.voipUuid || null, 3);
-        rejectCallSignal({ callId: payload?.callId || null, callerId });
+        rejectCallSignal({
+          callId: payload?.callId || null, callerId,
+          cause: { code: 'busy', trigger: 'system', source: 'app_auto', appState: AppState.currentState || null },
+        });
       }
       return;
     }
@@ -5415,7 +5421,10 @@ export const CallProvider = ({ children }) => {
       reject();
       return;
     }
-    rejectCallSignal({ callId: data?.callId || null, callerId: data?.callerId || null });
+    rejectCallSignal({
+      callId: data?.callId || null, callerId: data?.callerId || null,
+      cause: { code: 'user_decline', trigger: 'notification', source: 'user', appState: AppState.currentState || null },
+    });
   }, [reject, isForeignCallAction]);
 
   // End tapped on the active-call ongoing notification → hang up the live call.
@@ -5476,7 +5485,10 @@ export const CallProvider = ({ children }) => {
     const { send } = selectDeclinesToSend(pending, { now: Date.now() });
     send.forEach(({ callId, callerId }) => {
       if (__DEV__) console.log('[CALL][APP] replaying native DECLINE', { callId });
-      rejectCallSignal({ callId, callerId });
+      rejectCallSignal({
+        callId, callerId,
+        cause: { code: 'user_decline', trigger: 'notification_replay', source: 'user', appState: AppState.currentState || null },
+      });
     });
     try { clearPendingDeclines(); } catch (_) { /* no-op */ }
   }, [isAuthenticated]);

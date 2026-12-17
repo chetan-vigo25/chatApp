@@ -56,6 +56,7 @@
   <androidx.core.locationbutton/>
   <androidx.core.uwb/>
   <androidx.credentials/>
+  <androidx.credentials.agesignals/>
   <androidx.credentials.providerevents/>
   <androidx.credentials.registry/>
   <androidx.cursoradapter/>
@@ -107,6 +108,7 @@
   <androidx.paging/>
   <androidx.palette/>
   <androidx.pdf/>
+  <androidx.people/>
   <androidx.percentlayout/>
   <androidx.performance/>
   <androidx.photopicker/>

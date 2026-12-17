@@ -748,6 +748,20 @@ class MediaService {
       throw new Error(`Download failed (HTTP ${httpStatus})`);
     }
 
+    // A 2xx with an EMPTY body means the object in storage is 0 bytes (seen on
+    // a 22 Sep 2026 image: S3 content-length 0, meta size 107675). The size
+    // check below only ran for actualSize > 0, so the empty file was kept as
+    // "downloaded" and the bubble rendered blank forever. Nothing will ever
+    // serve real bytes for it: park it as unavailable ("missing from storage")
+    // instead of retrying.
+    {
+      const emptyInfo = await FileSystem.getInfoAsync(localPath, { size: true }).catch(() => null);
+      if (emptyInfo?.exists && Number(emptyInfo?.size || 0) === 0) {
+        try { await FileSystem.deleteAsync(localPath, { idempotent: true }); } catch { /* best-effort */ }
+        throw await markServerUnavailable({ mediaId, messageId, reason: 'lost' });
+      }
+    }
+
     // Integrity checks: content hash is authoritative when we can compute it
     // (≤16MB); byte size is the cheap fallback when no hash is available.
     const failIntegrity = async (reason) => {

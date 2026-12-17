@@ -87,7 +87,12 @@ Host at **`https://<domain>/.well-known/assetlinks.json`**
 - Check with Google's tester:
   `https://digitalassetlinks.googleapis.com/v1/statements:list?source.web.site=https://<domain>&relation=delegate_permission/common.handle_all_urls`
 
-> ⚠️ The Android release is currently signed with the **debug key**. App Links can only be verified once a real release/upload keystore exists. The app team will provide the final SHA-256 values.
+Where each fingerprint comes from:
+- **Play App Signing key** (required, since this is what store installs carry): Play Console → App integrity → App signing → "App signing key certificate" → SHA-256.
+- **Upload key**: the Android release is built with EAS, so EAS holds this keystore. `eas credentials -p android` → production → SHA-256. Play Console shows the same value under "Upload key certificate".
+- **Dev builds (optional, testing only)**: `keytool -list -v -keystore android/app/debug.keystore -alias androiddebugkey -storepass android -keypass android`. Add it only if links must open locally built debug APKs, and remove it before going live.
+
+The app team will send the final SHA-256 values.
 
 ---
 
@@ -186,7 +191,7 @@ Steps 2–5 are built and tested first with `talkstry://send?...`, which needs n
 ## 9. Decisions needed from backend / product
 
 - [ ] **Domain**: `talkstry.app`, `talkstry.com`, or a short one (e.g. `tt.me`-style)? It must be HTTPS, and the `.well-known` paths must be served without redirect.
-- [ ] **Android signing**: a real release/upload keystore, plus the Play App Signing SHA-256 for `assetlinks.json`.
+- [ ] **Android SHA-256 values** for `assetlinks.json`: the Play App Signing key and the EAS upload key (§3).
 - [ ] **`hideContact` users**: reachable by phone link (card shows `@userName`), or `404`?
 - [ ] Rate-limit values (§6).
 

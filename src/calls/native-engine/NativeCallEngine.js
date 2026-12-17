@@ -612,4 +612,6 @@ class NativeCallEngine {
 // Single engine instance per JS runtime — mirrors the single persistent
 // WebView the WebView architecture keeps mounted.
 const engine = new NativeCallEngine();
+// Dev-only handle for on-device call QA (read inbound/outbound audio stats).
+if (__DEV__) globalThis.__callEngine = engine;
 export default engine;

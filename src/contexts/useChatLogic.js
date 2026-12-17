@@ -18,6 +18,7 @@ import { useRealtimeChatActions, useRealtimeChatSlice } from "./RealtimeChatCont
 const selectInactiveGroupIds = (s) => s?.inactiveGroupIds;
 import localStorageService from '../services/LocalStorageService';
 import ChatDatabase from '../services/ChatDatabase';
+import { SCHEDULED_SYNC_EVENT } from '../utils/scheduledListSync';
 import { deriveMutationSeed } from '../utils/catchupChunks';
 import ContactDatabase from '../services/ContactDatabase';
 import { hashPhoneForMatch, onlyDigits } from '../utils/savedContactName';
@@ -1555,6 +1556,101 @@ export default function useChatLogic({ navigation, route }) {
     scheduledMessagesRef.current = scheduledMessages;
   }, [scheduledMessages]);
 
+  // ── Scheduled-message bookkeeping ──
+  // tempId → serverId once the server accepted the schedule (ack OR the
+  // message:schedule:response event, whichever lands first — both are handled).
+  const boundScheduledRef = useRef(new Map());
+  // Cancel tapped before the server acked: the cancel is sent once the real id
+  // is known (the server cannot cancel a temp_sched_ id).
+  // tempId → function(serverId) that sends the cancel.
+  const pendingScheduleCancelRef = useRef(new Map());
+
+  const bindScheduledToServer = useCallback((tempId, serverId, schedTime) => {
+    if (!tempId || !serverId) return;
+    if (boundScheduledRef.current.get(tempId) === String(serverId)) return;
+    boundScheduledRef.current.set(tempId, String(serverId));
+    const row = (scheduledMessagesRef.current || []).find((m) => m.tempId === tempId);
+    setScheduledMessages((prev) => prev.map((m) => (m.tempId !== tempId ? m : {
+      ...m,
+      id: serverId,
+      serverMessageId: serverId,
+      synced: true,
+      isScheduled: true,
+      scheduleTime: schedTime || m.scheduleTime,
+    })));
+    const pendingCancel = pendingScheduleCancelRef.current.get(tempId);
+    if (pendingCancel) {
+      pendingScheduleCancelRef.current.delete(tempId);
+      cancelledMsgIdsRef.current.add(String(serverId));
+      try { pendingCancel(serverId, tempId); } catch (_) { /* */ }
+      return; // the row is already shown as cancelled locally
+    }
+    (async () => {
+      try {
+        await ChatDatabase.acknowledgeMessage(tempId, serverId);
+        if (row) {
+          await ChatDatabase.upsertMessage({
+            ...row,
+            id: serverId,
+            serverMessageId: serverId,
+            status: 'scheduled',
+            isScheduled: true,
+            scheduleTime: schedTime || row.scheduleTime,
+          });
+        }
+      } catch (e) {
+        console.warn('[Schedule] DB persist error:', e?.message);
+      }
+    })();
+  }, []);
+
+  // Server refused (or never confirmed) a schedule: drop the optimistic row
+  // and give the text back, so nothing sits there looking scheduled.
+  const rollbackScheduled = useCallback((tempId, msgText, reason) => {
+    if (!tempId || boundScheduledRef.current.has(tempId)) return;
+    boundScheduledRef.current.set(tempId, null);
+    // Already cancelled by the user while unconfirmed → just drop it quietly.
+    const userCancelled = pendingScheduleCancelRef.current.delete(tempId);
+    setScheduledMessages((prev) => prev.filter((m) => m.tempId !== tempId));
+    setAllMessages((prev) => prev.filter((m) => m.tempId !== tempId && m.id !== tempId));
+    SqliteWriter.enqueue('deleteMessageForMe', { messageId: tempId }).catch(() => {});
+    if (userCancelled) return;
+    if (msgText) setText((cur) => (cur && cur.trim() ? cur : msgText));
+    Alert.alert("Couldn't schedule message", reason || 'Please try again.');
+  }, []);
+
+  // Server copies of our own pending scheduled rows. A copy that the server
+  // reports sent/delivered/read after scheduleTime IS the delivery — this
+  // device missed message:sent:ack (app closed / offline at that moment).
+  // Before, sync/history were blocked as "echoes" and the row kept its clock
+  // (and a Cancel the server refuses) forever.
+  const indexPendingScheduled = useCallback(() => {
+    const map = new Map();
+    for (const sm of (scheduledMessagesRef.current || [])) {
+      if (sm.status !== 'scheduled' && sm.status !== 'processing') continue;
+      [sm.id, sm.tempId, sm.serverMessageId].filter(Boolean).forEach((id) => map.set(String(id), sm));
+    }
+    return map;
+  }, []);
+  const isServerDeliveryOf = (raw, sm) => {
+    if (!['sent', 'delivered', 'read', 'seen'].includes(String(raw?.status || '').toLowerCase())) return false;
+    if (raw?.scheduledSentAt) return true;
+    const dueMs = Date.parse(sm?.scheduleTime || raw?.scheduleTime || '');
+    return Number.isFinite(dueMs) && dueMs <= Date.now();
+  };
+  // Clear the local schedule state BEFORE the upsert, so neither the
+  // scheduledMessages state nor the SQLite guard holds the row back.
+  const promoteDeliveredScheduled = useCallback(async (pairs) => {
+    if (!pairs.length) return;
+    const ids = new Set();
+    pairs.forEach(({ sm }) => [sm.id, sm.tempId, sm.serverMessageId].filter(Boolean).forEach((i) => ids.add(String(i))));
+    setScheduledMessages((prev) => prev.filter((m) => ![m.id, m.tempId, m.serverMessageId].some((i) => i && ids.has(String(i)))));
+    for (const { sm, raw } of pairs) {
+      const st = String(raw?.status || 'sent').toLowerCase();
+      await ChatDatabase.clearScheduleData(sm.serverMessageId || sm.id, st).catch(() => {});
+    }
+  }, []);
+
   // Build group members name lookup map from route item members or Redux currentGroup.
   // Display-name priority (per product spec): device contact name > backend name >
   // mobile number. The device contact name is resolved purely client-side from the
@@ -2256,6 +2352,30 @@ export default function useChatLogic({ navigation, route }) {
             allMessagesRef.current = cachedSame;
           } else {
             loadMessagesFromLocal(generatedChatId).catch(() => {});
+          }
+        }
+        // The init effect's cleanup that led here also REMOVED every socket
+        // listener of this screen and stopped heartbeat/presence. Returning
+        // without re-attaching left an open chat deaf: no fetch responses,
+        // no scheduled-delivery ack (the bubble kept its clock after the
+        // server had sent it), no edits/typing — until back-and-reopen.
+        const reSocket = getSocket();
+        if (reSocket) {
+          socketRef.current = reSocket;
+          setupSocketListeners(reSocket, generatedChatId);
+          if (isSocketConnected()) {
+            reSocket.emit('chat:join', { chatId: generatedChatId, userId }, () => {});
+            reSocket.emit('user:status', { userId, status: 'online', chatId: generatedChatId });
+            startHeartbeat();
+            resetIdleTimer();
+            if (!presenceCheckInterval.current) {
+              presenceCheckInterval.current = setInterval(() => {
+                if (isSocketConnected()) requestUserPresence();
+                else checkAndReconnectSocket();
+              }, PRESENCE_POLL_INTERVAL);
+            }
+            // Catch up on whatever arrived while the listeners were detached.
+            fetchAndSyncMessagesViaSocket(generatedChatId, { limit: SOCKET_FETCH_LIMIT, syncOnly: true });
           }
         }
         setIsLoadingInitial(false);
@@ -3055,17 +3175,10 @@ export default function useChatLogic({ navigation, route }) {
   const mergeMessagesIntoState = useCallback(async (incomingMessages = []) => {
     if (!Array.isArray(incomingMessages) || incomingMessages.length === 0) return;
 
-    // Filter out pending scheduled messages — they belong in scheduledMessages state, not allMessages
-    // Also skip server versions of messages that are still pending in scheduledMessages
-    // (server may return them with status 'sent' which would overwrite local 'scheduled' in DB)
-    const pendingSchedIds = new Set();
-    for (const sm of (scheduledMessagesRef.current || [])) {
-      if (sm.status === 'scheduled' || sm.status === 'processing') {
-        if (sm.id) pendingSchedIds.add(String(sm.id));
-        if (sm.tempId) pendingSchedIds.add(String(sm.tempId));
-        if (sm.serverMessageId) pendingSchedIds.add(String(sm.serverMessageId));
-      }
-    }
+    // Filter out pending scheduled messages — they belong in scheduledMessages state, not allMessages.
+    // A server copy of one of them is let through only when it is the delivery.
+    const pendingSched = indexPendingScheduled();
+    const deliveredScheduled = [];
 
     const filtered = incomingMessages.filter(raw => {
       if (raw?.status === 'scheduled') return false;
@@ -3085,9 +3198,18 @@ export default function useChatLogic({ navigation, route }) {
         raw.scheduleTimeLabel = null;
         raw.schedule_time = null;
       }
-      // Block server echoes of our pending scheduled messages
+      // Block server echoes of our pending scheduled messages — unless delivered
       const rawId = raw?.messageId || raw?._id || raw?.id || raw?.serverMessageId;
-      if (rawId && pendingSchedIds.has(String(rawId))) return false;
+      const pendingRow = rawId ? pendingSched.get(String(rawId)) : null;
+      if (pendingRow) {
+        if (!isServerDeliveryOf(raw, pendingRow)) return false;
+        deliveredScheduled.push({ sm: pendingRow, raw });
+        raw.isScheduled = false;
+        raw.scheduleTime = null;
+        raw.wasScheduled = true;
+        raw.scheduleTimeLabel = pendingRow.scheduleTimeLabel || null;
+        return true;
+      }
       // Block premature messages (scheduleTime in the future)
       return !isFuture;
     });
@@ -3102,29 +3224,33 @@ export default function useChatLogic({ navigation, route }) {
       return msg;
     });
 
+    await promoteDeliveredScheduled(deliveredScheduled);
     await ChatDatabase.upsertMessages(normalized);
     refreshMessagesFromDB();
-  }, [normalizeIncomingMessage, refreshMessagesFromDB]);
+  }, [normalizeIncomingMessage, refreshMessagesFromDB, indexPendingScheduled, promoteDeliveredScheduled]);
 
   const replaceMessagesForChat = useCallback(async (incomingMessages = [], targetChatId = null) => {
     const effectiveChatId = targetChatId || chatIdRef.current;
     if (!effectiveChatId) return;
 
-    // Build set of pending scheduled message IDs to protect from overwrite
-    const pendingSchedIds = new Set();
-    for (const sm of (scheduledMessagesRef.current || [])) {
-      if (sm.status === 'scheduled' || sm.status === 'processing') {
-        if (sm.id) pendingSchedIds.add(String(sm.id));
-        if (sm.tempId) pendingSchedIds.add(String(sm.tempId));
-        if (sm.serverMessageId) pendingSchedIds.add(String(sm.serverMessageId));
-      }
-    }
+    // Pending scheduled rows are protected from server overwrite — except
+    // the server's copy of their delivery (see isServerDeliveryOf).
+    const pendingSched = indexPendingScheduled();
+    const deliveredScheduled = [];
 
     const normalizedIncoming = (Array.isArray(incomingMessages) ? incomingMessages : [])
       .filter(raw => {
-        // Don't let server overwrite pending scheduled messages
         const rawId = raw?.messageId || raw?._id || raw?.id || raw?.serverMessageId;
-        if (rawId && pendingSchedIds.has(String(rawId))) return false;
+        const pendingRow = rawId ? pendingSched.get(String(rawId)) : null;
+        if (pendingRow) {
+          if (!isServerDeliveryOf(raw, pendingRow)) return false;
+          deliveredScheduled.push({ sm: pendingRow, raw });
+          raw.isScheduled = false;
+          raw.scheduleTime = null;
+          raw.wasScheduled = true;
+          raw.scheduleTimeLabel = pendingRow.scheduleTimeLabel || null;
+          return true;
+        }
         if (raw?.status === 'scheduled') return false;
         if (raw?.status === 'processing') return false;
         if (raw?.status === 'cancelled') return false;
@@ -3149,9 +3275,10 @@ export default function useChatLogic({ navigation, route }) {
         });
 
     // SQLite-first: batch write then refresh
+    await promoteDeliveredScheduled(deliveredScheduled);
     await ChatDatabase.upsertMessages(normalizedIncoming);
     refreshMessagesFromDB(true);
-  }, [normalizeIncomingMessage, refreshMessagesFromDB]);
+  }, [normalizeIncomingMessage, refreshMessagesFromDB, indexPendingScheduled, promoteDeliveredScheduled]);
 
   // Trailing chat-level read. Messages read WHILE the chat is open only send
   // per-message receipts (message:read / read:bulk / group:message:read); the
@@ -3810,6 +3937,26 @@ export default function useChatLogic({ navigation, route }) {
               && getMessageStatusPriority(prevMsg.status) > getMessageStatusPriority(m.status)) {
               patch = { ...(patch || {}), status: prevMsg.status };
             }
+            // Delete-for-everyone is MONOTONIC too. A refresh whose SQLite read
+            // raced the delete's UPDATE (the row was still being inserted when
+            // the delete event arrived) returned the original row and replaced
+            // the on-screen tombstone — the open chat showed the message again
+            // until reopened. A rejected delete is rolled back in memory first
+            // (restoreDeletedMessage), so prevMsg is no longer deleted then.
+            if (prevMsg.isDeleted && prevMsg.deletedFor === 'everyone' && !m.isDeleted) {
+              patch = {
+                ...(patch || {}),
+                isDeleted: true,
+                deletedFor: 'everyone',
+                deletedBy: prevMsg.deletedBy,
+                placeholderText: prevMsg.placeholderText,
+                text: prevMsg.text,
+                mediaUrl: null,
+                mediaThumbnailUrl: null,
+                previewUrl: null,
+                localUri: null,
+              };
+            }
             // Always prefer in-memory reactions over SQLite — optimistic updates are more recent
             if (prevMsg.reactions && typeof prevMsg.reactions === 'object' && Object.keys(prevMsg.reactions).length > 0) {
               if (!m.reactions || typeof m.reactions !== 'object' || Object.keys(m.reactions).length === 0) {
@@ -3925,8 +4072,18 @@ export default function useChatLogic({ navigation, route }) {
 
         // Clean up: remove sent/delivered messages from scheduledMessages
         // (they're now in allMessages via DB, no longer need the in-memory copy)
+        // Also drop a pending entry whose row SQLite already holds as
+        // delivered (its ack/sync was handled elsewhere, e.g. the app-wide
+        // sent-ack while this screen's listeners were detached) — otherwise
+        // the stale copy keeps blocking Delete with "Cancel the schedule first".
+        const deliveredIds = new Set();
+        for (const m of enriched) {
+          if (!['sent', 'delivered', 'read', 'seen'].includes(String(m?.status || '').toLowerCase())) continue;
+          [m.id, m.serverMessageId].filter(Boolean).forEach((i) => deliveredIds.add(String(i)));
+        }
         setScheduledMessages(prev => {
-          const cleaned = prev.filter(m => m.status === 'scheduled' || m.status === 'processing' || m.status === 'failed');
+          const cleaned = prev.filter(m => (m.status === 'scheduled' || m.status === 'processing' || m.status === 'failed')
+            && ![m.id, m.serverMessageId].some((i) => i && deliveredIds.has(String(i))));
           return cleaned.length !== prev.length ? cleaned : prev;
         });
 
@@ -4092,6 +4249,27 @@ export default function useChatLogic({ navigation, route }) {
       if (cid && chatIdRef.current && String(cid) === String(chatIdRef.current)) {
         refreshMessagesFromDB();
       }
+    });
+    return () => sub.remove();
+  }, [refreshMessagesFromDB]);
+
+  // Server pending-schedule list reconciled SQLite (utils/scheduledListSync):
+  // rows restored after a reinstall, or cancelled on another device. Restored
+  // rows reach scheduledMessages through refreshMessagesFromDB; cancelled ones
+  // must also leave the in-memory pending list (the refresh only ADDS there).
+  useEffect(() => {
+    const sub = DeviceEventEmitter.addListener(SCHEDULED_SYNC_EVENT, (payload) => {
+      const cid = payload?.chatId;
+      if (!cid || !chatIdRef.current || String(cid) !== String(chatIdRef.current)) return;
+      const gone = new Set((payload?.cancelled || []).map(String));
+      if (gone.size) {
+        gone.forEach((id) => cancelledMsgIdsRef.current.add(id));
+        setScheduledMessages((prev) => {
+          const next = prev.filter((m) => ![m.id, m.serverMessageId, m.tempId].some((i) => i && gone.has(String(i))));
+          return next.length !== prev.length ? next : prev;
+        });
+      }
+      refreshMessagesFromDB();
     });
     return () => sub.remove();
   }, [refreshMessagesFromDB]);
@@ -5341,63 +5519,24 @@ export default function useChatLogic({ navigation, route }) {
     // ─── SCHEDULED MESSAGE LISTENERS ───
     // ─── SCHEDULED MESSAGE LISTENERS ───
 
-    // Server confirms schedule was created → replace tempId with real messageId
-    // KEEP all schedule fields (isScheduled, scheduleTime, scheduleTimeLabel)
+    // Server confirms schedule was created → bind tempId to the real messageId.
+    // The ack callback in scheduleMessage does the same; bindScheduledToServer
+    // is idempotent. Match on the scheduleTime the server echoes back (it is the
+    // exact ISO string we sent) — "the most recent temp row" mis-bound two
+    // schedules sent in quick succession.
     const onScheduleResponse = (data) => {
       const source = data?.data || data;
+      if (data?.status === false) return; // error — the ack callback handles it
       const serverId = source?.messageId;
       const schedTime = source?.scheduleTime;
-      const responseChatId = source?.chatId;
       if (!serverId) return;
-
-      setScheduledMessages(prev => {
-        // Find the most recent unconfirmed scheduled message
-        const idx = prev.findIndex(m =>
-          m.isScheduled && m.status === 'scheduled' &&
-          String(m.id || '').startsWith('temp_sched_')
-        );
-        if (idx === -1) return prev;
-        const updated = [...prev];
-        const old = updated[idx];
-        updated[idx] = {
-          ...old,
-          id: serverId,
-          serverMessageId: serverId,
-          tempId: old.tempId, // keep tempId for reference
-          synced: true,
-          // PRESERVE all schedule fields
-          isScheduled: true,
-          status: 'scheduled',
-          scheduleTime: schedTime || old.scheduleTime,
-          scheduleTimeLabel: old.scheduleTimeLabel,
-          ...(responseChatId ? { chatId: responseChatId } : {}),
-        };
-        return updated;
-      });
-
-      // Persist the tempId → serverId transition in SQLite (sequential to avoid race)
-      setTimeout(async () => {
-        const scheduled = scheduledMessagesRef.current || [];
-        const tempMsg = scheduled.find(m =>
-          m.serverMessageId === serverId ||
-          (m.isScheduled && m.status === 'scheduled' && String(m.tempId || '').startsWith('temp_sched_'))
-        );
-        if (tempMsg?.tempId && tempMsg.tempId !== serverId) {
-          try {
-            await ChatDatabase.acknowledgeMessage(tempMsg.tempId, serverId);
-            // Re-save with schedule data to ensure it's preserved after acknowledge
-            await ChatDatabase.upsertMessage({
-              ...tempMsg,
-              id: serverId,
-              serverMessageId: serverId,
-              status: 'scheduled',
-              isScheduled: true,
-            });
-          } catch (e) {
-            console.warn('[Schedule] DB persist error:', e);
-          }
-        }
-      }, 100);
+      const pending = (scheduledMessagesRef.current || []).filter((m) =>
+        String(m.id || '').startsWith('temp_sched_') && !boundScheduledRef.current.has(m.tempId));
+      if (!pending.length) return;
+      const exact = schedTime ? pending.filter((m) => m.scheduleTime === schedTime) : [];
+      // Oldest first: prev is newest-first and the server answers in order.
+      const match = exact.length === 1 ? exact[0] : (exact[exact.length - 1] || pending[pending.length - 1]);
+      bindScheduledToServer(match.tempId, serverId, schedTime);
     };
     registerSocketHandler('message:schedule:response', onScheduleResponse);
     registerSocketHandler('group:message:schedule:response', onScheduleResponse);
@@ -7773,9 +7912,36 @@ export default function useChatLogic({ navigation, route }) {
   }, [text, replyTarget, chatData.peerUser, sendTypingStatus, updateMessageStatus, checkAndReconnectSocket, isLocalTyping, markUserOnline, onLocalOutgoingMessage, sendMessageViaSocket, refreshMessagesFromDB]);
 
   /* ========== Schedule message flow ========== */
+  // Server contract (checked live 2026-12-16):
+  //   message:schedule {receiverId,text,messageType,scheduleTime}
+  //   group:message:schedule {groupId,text,messageType,scheduleTime}
+  //     ack ok    → { status:true,  data:{ messageId, chatId, scheduleTime } }
+  //     ack error → { status:false, data:{ code, message } }  (e.g. VALIDATION_ERROR
+  //                 "scheduleTime must be in the future"). There is NO ack.error.
+  //   Pending scheduled messages are NOT in message:history / message:sync, so
+  //   the sender's local row is the only copy on this device.
+  //   At scheduleTime: sender gets message:sent:ack {isScheduled:true}, receiver
+  //   message:new {isScheduled:true, scheduleTime}.
+  //   (group:)message:cancel:scheduled {messageId[,groupId]} → {status:true,
+  //   data:{cancelled:true}}; after delivery → status:false, code INVALID_STATUS.
+  const SCHEDULE_ACK_TIMEOUT_MS = 15000;
+
   const scheduleMessage = useCallback(async (scheduleTime) => {
     if (!text.trim() || !scheduleTime) return;
     if (amNotGroupMemberRef.current) return; // left / removed from group — can't send
+    const scheduledMs = Date.parse(scheduleTime);
+    if (!Number.isFinite(scheduledMs) || scheduledMs <= Date.now()) {
+      Alert.alert("Couldn't schedule message", 'Pick a time in the future.');
+      return;
+    }
+
+    // The server holds a scheduled message; with no socket nothing would reach
+    // it, and a local-only "scheduled" row would never be delivered.
+    const socket = socketRef.current || getSocket();
+    if (!socket || !isSocketConnected()) {
+      Alert.alert("You're offline", 'Connect to the internet to schedule this message.');
+      return;
+    }
 
     const msgText = text.trim();
     const tempId = `temp_sched_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
@@ -7788,6 +7954,10 @@ export default function useChatLogic({ navigation, route }) {
 
     const receiverId = isGrpSend ? null : (chatData.peerUser?._id || null);
     const groupId = isGrpSend ? (chatData.groupId || chatData.group?._id || chatIdRef.current) : null;
+    if (!isGrpSend && !receiverId) {
+      Alert.alert("Couldn't schedule message", 'This chat is not ready yet. Please try again.');
+      return;
+    }
 
     const newMessage = {
       id: tempId,
@@ -7820,68 +7990,95 @@ export default function useChatLogic({ navigation, route }) {
     // Persist locally
     ChatDatabase.upsertMessage({ ...newMessage, chatId: chatIdRef.current }).catch(() => {});
 
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      if (boundScheduledRef.current.has(tempId)) return; // the response event bound it
+      rollbackScheduled(tempId, msgText, "The server didn't confirm the schedule. Check your connection and try again.");
+    }, SCHEDULE_ACK_TIMEOUT_MS);
+    const onAck = (ack) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      const serverId = ack?.data?.messageId;
+      if (ack && ack.status !== false && !ack.error && serverId) {
+        bindScheduledToServer(tempId, serverId, ack?.data?.scheduleTime || scheduleTime);
+        return;
+      }
+      if (boundScheduledRef.current.has(tempId)) return;
+      const reason = ack?.data?.message || ack?.error?.message || (typeof ack?.error === 'string' ? ack.error : null);
+      console.warn('[Schedule] server refused schedule:', ack?.data?.code || ack?.error || 'no id');
+      rollbackScheduled(tempId, msgText, reason);
+    };
+
     if (isGrpSend) {
-      // ── GROUP: server-side scheduling ──
-      // Server supports group:message:schedule — same pattern as 1-on-1.
-      // Server holds the message and delivers at scheduleTime via group:message:sent + group:message:received.
-      const socket = socketRef.current || getSocket();
-      if (socket && isSocketConnected()) {
-        socket.emit('group:message:schedule', {
-          groupId,
-          text: msgText,
-          messageType: 'text',
-          scheduleTime: scheduleTime,
-        }, (ack) => {
-          if (ack?.error) {
-            console.warn('[Schedule] Group server error:', ack.error);
-            setScheduledMessages(prev => prev.map(m =>
-              m.tempId === tempId ? { ...m, status: 'failed' } : m
-            ));
-          }
-        });
-      } else {
-        setScheduledMessages(prev => prev.map(m =>
-          m.tempId === tempId ? { ...m, status: 'failed' } : m
-        ));
-      }
+      socket.emit('group:message:schedule', {
+        groupId,
+        text: msgText,
+        messageType: 'text',
+        scheduleTime: scheduleTime,
+      }, onAck);
     } else {
-      // ── 1-on-1: server-side scheduling ──
-      const socket = socketRef.current || getSocket();
-      if (socket && isSocketConnected()) {
-        socket.emit('message:schedule', {
-          receiverId,
-          text: msgText,
-          messageType: 'text',
-          scheduleTime: scheduleTime,
-        }, (ack) => {
-          if (ack?.error) {
-            console.warn('[Schedule] Server error:', ack.error);
-            setScheduledMessages(prev => prev.map(m =>
-              m.tempId === tempId ? { ...m, status: 'failed' } : m
-            ));
-          }
-        });
-      } else {
-        setScheduledMessages(prev => prev.map(m =>
-          m.tempId === tempId ? { ...m, status: 'failed' } : m
-        ));
-      }
+      socket.emit('message:schedule', {
+        receiverId,
+        text: msgText,
+        messageType: 'text',
+        scheduleTime: scheduleTime,
+      }, onAck);
     }
-  }, [text, chatData, updateMessageStatus]);
+  }, [text, chatData, bindScheduledToServer, rollbackScheduled]);
+
+  // Put a cancelled-locally row back the way it was (cancel refused by server).
+  const restoreAfterFailedCancel = useCallback((match, allIds, alreadySent, reason) => {
+    allIds.forEach((id) => cancelledMsgIdsRef.current.delete(String(id)));
+    const ids = new Set(allIds.map(String));
+    const sameRow = (m) => ids.has(String(m.id)) || ids.has(String(m.serverMessageId)) || ids.has(String(m.tempId));
+    const serverId = match?.serverMessageId || match?.id;
+    if (alreadySent) {
+      // Delivered before the cancel landed: show what the receiver has.
+      setAllMessages((all) => all.map((m) => (sameRow(m)
+        ? { ...m, status: 'sent', isScheduled: false, wasScheduled: true, scheduleTime: null, scheduleTimeLabel: match?.scheduleTimeLabel || null }
+        : m)));
+      if (serverId) ChatDatabase.clearScheduleData(serverId, 'sent').then(() => refreshMessagesFromDB()).catch(() => {});
+      Alert.alert('Already sent', 'This message was already delivered, so it could not be cancelled.');
+      return;
+    }
+    if (match) {
+      setAllMessages((all) => all.filter((m) => !sameRow(m)));
+      setScheduledMessages((prev) => (prev.some(sameRow) ? prev : [match, ...prev]));
+      ChatDatabase.upsertMessage({ ...match, status: 'scheduled', isScheduled: true })
+        .then(() => refreshMessagesFromDB()).catch(() => {});
+    }
+    Alert.alert("Couldn't cancel", reason || 'Please try again.');
+  }, [refreshMessagesFromDB]);
 
   const cancelScheduledMessage = useCallback(async (messageId) => {
     if (!messageId) return;
 
-    // Track cancelled ID — block this message from reaching receiver even if server delivers it
-    cancelledMsgIdsRef.current.add(String(messageId));
-    // Also track all ID variants from scheduledMessages
     const scheduled = scheduledMessagesRef.current || [];
     const match = scheduled.find(m =>
       m.id === messageId || m.serverMessageId === messageId || m.tempId === messageId
     );
+    // Too late: the server has (or is about to have) delivered it.
+    const dueMs = Date.parse(match?.scheduleTime || '');
+    if (Number.isFinite(dueMs) && dueMs <= Date.now()) {
+      Alert.alert('Already sent', 'The scheduled time has passed, so this message can no longer be cancelled.');
+      return;
+    }
+    // A cancel only exists on the server; offline it would be local-only and
+    // the server would still deliver the message.
+    const socket = socketRef.current || getSocket();
+    if (!socket || !isSocketConnected()) {
+      Alert.alert("You're offline", 'Connect to the internet to cancel this scheduled message.');
+      return;
+    }
+
     const allIds = match
-      ? [match.id, match.serverMessageId, match.tempId].filter(Boolean)
+      ? [...new Set([match.id, match.serverMessageId, match.tempId].filter(Boolean))]
       : [messageId];
+    // Track cancelled IDs — block this message from reaching the list even if
+    // the server delivers it in a race.
     allIds.forEach(id => cancelledMsgIdsRef.current.add(String(id)));
 
     // Clear group schedule timer if exists
@@ -7893,9 +8090,8 @@ export default function useChatLogic({ navigation, route }) {
       }
     }
 
-    // Determine the best server-side ID to send for cancel
-    const serverMsgId = match?.serverMessageId || match?.id || messageId;
     const isGrpCancel = chatData?.chatType === 'group' || chatData?.isGroup;
+    const grpId = chatData?.groupId || chatData?.group?._id || chatIdRef.current;
 
     // Move from scheduledMessages → allMessages with status 'cancelled' (in-place, no flicker)
     setScheduledMessages(prev => {
@@ -7920,33 +8116,35 @@ export default function useChatLogic({ navigation, route }) {
     });
 
     // Persist: clear schedule data, set status cancelled — persist ALL known IDs
-    const clearPromises = [...new Set(allIds)].map(id =>
-      ChatDatabase.clearScheduleData(id, 'cancelled').catch(() => {})
-    );
-    Promise.all(clearPromises).then(() => refreshMessagesFromDB());
+    Promise.all(allIds.map(id => ChatDatabase.clearScheduleData(id, 'cancelled').catch(() => {})))
+      .then(() => refreshMessagesFromDB());
 
-    // Tell server to cancel
-    const socket = socketRef.current || getSocket();
-    if (socket && isSocketConnected()) {
+    const emitCancel = (serverMsgId, tempIdForPayload) => {
+      const s = socketRef.current || getSocket();
+      if (!s) { restoreAfterFailedCancel(match, allIds, false, 'Not connected.'); return; }
+      const onAck = (ack) => {
+        if (ack && ack.status !== false && !ack.error) return; // cancelled
+        const code = ack?.data?.code || '';
+        console.warn('[Schedule] cancel refused:', code || ack?.error || 'no ack');
+        restoreAfterFailedCancel(match, allIds, code === 'INVALID_STATUS', ack?.data?.message);
+      };
       if (isGrpCancel) {
-        // Group: server-side cancel
-        socket.emit('group:message:cancel:scheduled', {
-          messageId: serverMsgId,
-          groupId: chatData?.groupId || chatData?.group?._id || chatIdRef.current,
-        }, (ack) => {
-          if (ack?.error) console.warn('[Schedule] group cancel error:', ack.error);
-        });
+        s.emit('group:message:cancel:scheduled', { messageId: serverMsgId, groupId: grpId }, onAck);
       } else {
-        // 1-on-1: server-side cancel
-        socket.emit('message:cancel:scheduled', {
-          messageId: serverMsgId,
-          tempId: match?.tempId || null,
-        }, (ack) => {
-          if (ack?.error) console.warn('[Schedule] cancel error:', ack.error);
-        });
+        s.emit('message:cancel:scheduled', { messageId: serverMsgId, tempId: tempIdForPayload || null }, onAck);
       }
+    };
+
+    // Not acked yet → the server only knows the real id; send once it is bound.
+    const serverMsgId = match?.serverMessageId
+      || (match && !String(match.id || '').startsWith('temp_sched_') ? match.id : null)
+      || (String(messageId).startsWith('temp_sched_') ? null : messageId);
+    if (!serverMsgId && match?.tempId) {
+      pendingScheduleCancelRef.current.set(match.tempId, emitCancel);
+      return;
     }
-  }, [chatData]);
+    emitCancel(serverMsgId, match?.tempId);
+  }, [chatData, refreshMessagesFromDB, restoreAfterFailedCancel]);
 
   const sendLocationMessage = useCallback(async ({ latitude, longitude, address = '', mapPreviewUrl = '' } = {}) => {
     if (amNotGroupMemberRef.current) return; // left / removed from group — can't send
@@ -8705,31 +8903,10 @@ export default function useChatLogic({ navigation, route }) {
       }
     } catch { /* cleanup is best-effort — never blocks the delete */ }
 
-    // Check SQLite first — if already deleted, only refresh UI (no duplicate write)
-    const existing = await ChatDatabase.getMessage(normalizedMsgId);
-    if (!existing) {
-      // OUT-OF-ORDER: the delete arrived before the message itself. Persist the
-      // intent so it's re-applied when the message later syncs in.
-      if (isDeletedForEveryone) {
-        // Everyone-tombstone registry already re-applies on arrival
-        // (normalizeIncomingMessage resolves isDeleted from it).
-        registerDeletedTombstone(normalizedMsgId, {
-          deletedBy,
-          placeholderText: buildDeletePlaceholderText(isDeletedBySelf),
-        });
-      } else {
-        // Delete-for-me before arrival: register so upsert/load never inserts it.
-        ChatDatabase.registerDeletedForMe(normalizedMsgId).catch(() => {});
-      }
-      return;
-    }
-    if (existing.isDeleted && isDeletedForEveryone) {
-      // Already marked deleted — just make sure UI reflects it
-      refreshMessagesFromDB(true);
-      return;
-    }
-
-    // 1. Update in-memory state immediately (optimistic — instant UI update)
+    // 1. Update in-memory state FIRST (instant UI update). This used to run only
+    // after the SQLite lookup below, so a message still being written (a slow
+    // insert of a message deleted seconds after it arrived) took the
+    // OUT-OF-ORDER branch and the open chat kept showing the original text.
     setAllMessages(prev => prev.map(msg => {
       const msgId = msg.serverMessageId || msg.id || msg.tempId;
       if (!sameId(msgId, normalizedMsgId)) return msg;
@@ -8754,13 +8931,37 @@ export default function useChatLogic({ navigation, route }) {
       };
     }).filter(msg => !msg._removedForMe));
 
+    const existing = await ChatDatabase.getMessage(normalizedMsgId);
+    if (!existing) {
+      // OUT-OF-ORDER: the delete arrived before the message row exists (not
+      // synced yet, or its insert is still queued). Persist the intent so it's
+      // re-applied when the row is written.
+      if (isDeletedForEveryone) {
+        registerDeletedTombstone(normalizedMsgId, {
+          deletedBy,
+          placeholderText: buildDeletePlaceholderText(isDeletedBySelf),
+        });
+        // Records a pending delete that _runInsert applies to the late row.
+        ChatDatabase.markMessageDeleted(normalizedMsgId, deletedBy, buildDeletePlaceholderText(isDeletedBySelf)).catch(() => {});
+      } else {
+        // Delete-for-me before arrival: register so upsert/load never inserts it.
+        ChatDatabase.registerDeletedForMe(normalizedMsgId).catch(() => {});
+      }
+      return;
+    }
+    // Already deleted in SQLite (the app-wide handler, utils/privateDeleteSync,
+    // usually writes it first) — skip the duplicate write.
+    const alreadyDeletedInDb = Boolean(existing.isDeleted && isDeletedForEveryone);
+
     // 2. Persist to SQLite (source of truth for next load)
     if (isDeletedForEveryone) {
       registerDeletedTombstone(normalizedMsgId, {
         deletedBy,
         placeholderText: buildDeletePlaceholderText(isDeletedBySelf),
       });
-      await ChatDatabase.markMessageDeleted(normalizedMsgId, deletedBy, buildDeletePlaceholderText(isDeletedBySelf));
+      if (!alreadyDeletedInDb) {
+        await ChatDatabase.markMessageDeleted(normalizedMsgId, deletedBy, buildDeletePlaceholderText(isDeletedBySelf));
+      }
     } else {
       removeDeletedTombstone(normalizedMsgId);
       await ChatDatabase.deleteMessageForMe(normalizedMsgId);
@@ -8853,6 +9054,20 @@ export default function useChatLogic({ navigation, route }) {
   // the long-press action sheet, which deletes a single message WITHOUT ever
   // entering selection mode — so no header selection toolbar appears).
   const deleteMessagesByIds = useCallback(async (ids, deleteForEveryone) => {
+    // A pending scheduled message lives on the server until its time: deleting
+    // the local row would NOT stop the delivery (the receiver still gets it,
+    // the sender no longer sees it). Cancel first, then delete the cancelled row.
+    const pendingSched = indexPendingScheduled();
+    const stillPending = (id) => {
+      const sm = pendingSched.get(String(id));
+      if (!sm) return false;
+      const dueMs = Date.parse(sm.scheduleTime || sm.payload?.scheduleTime || '');
+      return !(Number.isFinite(dueMs) && dueMs <= Date.now()); // past due = already sent
+    };
+    if ((ids || []).some(stillPending)) {
+      Alert.alert('Scheduled message', 'Cancel the schedule first, then delete the message.');
+      return;
+    }
     try {
       const socket = getSocket();
       const latestMessages = allMessagesRef.current || [];
@@ -8936,7 +9151,7 @@ export default function useChatLogic({ navigation, route }) {
     } catch (error) {
       Alert.alert("Error", "Failed to delete messages");
     }
-  }, [handleDeleteMessage, chatData]);
+  }, [handleDeleteMessage, chatData, indexPendingScheduled]);
 
   // Backward-compatible wrapper: delete the currently multi-selected messages.
   const deleteSelectedMessages = useCallback(

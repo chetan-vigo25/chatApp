@@ -6,6 +6,7 @@ import { performSessionReset, saveAuthSession } from '../../../services/sessionM
 import secureTokenStore from '../../../services/secureTokenStore';
 import { resetToLogin, resetToAccountStatus } from '../navigationService';
 import ChatDatabase from '../../../services/ChatDatabase';
+import { connectSocketSafely } from './socketConnectGuard';
 
 // Presence heartbeat: while the app is foregrounded we refresh the server's
 // liveness key on this cadence. Stopped on background/disconnect so a suspended
@@ -41,7 +42,7 @@ const startPresenceHeartbeat = () => {
       console.warn('💀 socket looks connected but nothing inbound — forcing reconnect');
       lastInboundAt = Date.now(); // don't retrigger while the reconnect runs
       try { socket.disconnect(); } catch (_) { /* */ }
-      try { socket.connect(); } catch (_) { /* */ }
+      try { connectSocketSafely(socket); } catch (_) { /* */ }
       return;
     }
     socket.emit('presence:heartbeat');
@@ -470,7 +471,9 @@ const reconnectSocketWithFreshToken = async ({ accessToken, deviceId }) => {
       socket.disconnect();
     }
 
-    socket.connect();
+    // A CONNECT already in flight carries the OLD token: restart it once
+    // instead of stacking a second CONNECT (server force-closes on that).
+    connectSocketSafely(socket, { restartIfConnecting: true });
     setTimeout(finalize, 10000);
   });
 };
@@ -675,7 +678,8 @@ const requestSocketReauthentication = async (reason = 'unknown', navigation = cu
           }, REAUTH_CONNECT_TIMEOUT_MS);
 
           socketRef.once('connect', onConnect);
-          socketRef.connect();
+          // In flight already → its 'connect' fires onConnect; never a 2nd CONNECT.
+          connectSocketSafely(socketRef);
         });
 
         lastError = null;
@@ -1306,7 +1310,7 @@ export const initSocket = async (deviceInfo, navigation) => {
       attachCoreSocketListeners(navigation);
       if (!socket.connected) {
         updateSocketState({ status: 'reconnecting', connected: false });
-        socket.connect();
+        connectSocketSafely(socket);
       }
       return socket;
     }
@@ -1426,8 +1430,10 @@ const emitBackToForeground = () => {
 // OS froze it while the app was suspended or while the radio was down, so after
 // the network returns the app can sit "disconnected" for seconds with nothing
 // in flight. Watching NetInfo lets us kick a connect attempt on the exact edge
-// where it can actually succeed. Best-effort and idempotent — socket.connect()
-// on an already-connected/connecting socket is a no-op.
+// where it can actually succeed. Best-effort and idempotent via
+// connectSocketSafely: a RAW socket.connect() is a no-op only when already
+// connected — on a CONNECTING socket it sends a second CONNECT and the server
+// force-closes the connection (call-drop audit, 2026-12-15).
 const setupNetworkReconnect = (navigation) => {
   let unsub = () => {};
   let wasOnline = true;
@@ -1626,7 +1632,7 @@ export const reconnectSocket = async (navigation) => {
   // Try simple reconnect first before full reauthentication
   try {
     updateSocketState({ status: 'reconnecting', connected: false });
-    socket.connect();
+    connectSocketSafely(socket);
     await new Promise((resolve, reject) => {
       let settled = false;
       const timer = setTimeout(() => {

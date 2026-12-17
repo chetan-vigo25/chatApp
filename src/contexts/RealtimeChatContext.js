@@ -35,6 +35,8 @@ import { computeSenderType } from '../utils/messageDirection';
 import { normalizeMentions } from '../utils/mentions';
 import { extractReplyFields } from '../utils/replyFields';
 import { pickMediaAvailability } from '../utils/mediaRef';
+import { applyEveryoneDeleteEvent, healDeletedLastMessages } from '../utils/privateDeleteSync';
+import { syncPendingScheduled } from '../utils/scheduledListSync';
 
 const TYPING_TTL = 10000;
 const CHAT_HIGHLIGHT_TTL = 2000;
@@ -649,6 +651,18 @@ const pickHighestMessageStatus = (currentStatus, incomingStatus) => {
     : currentNormalized;
 };
 
+// Per-message flags reset whenever a row's lastMessage becomes a DIFFERENT
+// message (the reducers build it by spreading the previous lastMessage).
+const FRESH_LAST_MESSAGE_FLAGS = Object.freeze({
+  isDeleted: false,
+  deletedFor: null,
+  deletedBy: null,
+  placeholderText: null,
+  isEdited: false,
+  editedAt: null,
+  call: null,
+});
+
 const getMessageIdentifier = (message = {}) => {
   return normalizeId(
     message?.serverMessageId ||
@@ -724,26 +738,33 @@ const buildLastMessageFromItem = (existingChat, item, fallbackTimestamp) => {
     ? pickHighestMessageStatus(baseLastMessage?.status, incomingStatusRaw)
     : (normalizeMessageDeliveryStatus(incomingStatusRaw) || 'sent');
 
+  // Per-message flags must never leak from the PREVIOUS last message onto a
+  // new one. `incoming.isDeleted || base.isDeleted` turned a fresh message
+  // (isDeleted:false) into "This message was deleted" whenever the message
+  // before it had been deleted for everyone. Only inherit when the update is
+  // about the same message (or carries no id at all).
+  const inherit = (isNewDifferentMessage && !isSameMessage) ? null : baseLastMessage;
+
   return {
-    ...baseLastMessage,
+    ...(inherit || {}),
     seq: item?.lastMessage?.seq ?? item?.lastMessageSeq ?? baseLastMessage?.seq ?? null,
     serverMessageId: item?.lastMessage?.serverMessageId || item?.lastMessage?.messageId || item?.messageId || baseLastMessage?.serverMessageId || null,
     messageId: item?.lastMessage?.messageId || item?.messageId || baseLastMessage?.messageId || null,
     tempId: item?.lastMessage?.tempId || item?.tempId || baseLastMessage?.tempId || null,
     id: item?.lastMessage?.id || item?.messageId || item?.id || baseLastMessage?.id || null,
     text: messageText,
-    isEdited: keepLocalEdit ? true : (item?.lastMessage?.isEdited || item?.isEdited || baseLastMessage?.isEdited || false),
-    editedAt: keepLocalEdit ? baseLastMessage.editedAt : (item?.lastMessage?.editedAt || item?.editedAt || baseLastMessage?.editedAt || null),
-    isDeleted: keepLocalDelete ? true : (item?.lastMessage?.isDeleted || baseLastMessage?.isDeleted || false),
-    deletedFor: keepLocalDelete ? 'everyone' : (item?.lastMessage?.deletedFor || baseLastMessage?.deletedFor || null),
-    placeholderText: keepLocalDelete ? baseLastMessage.placeholderText : (item?.lastMessage?.placeholderText || baseLastMessage?.placeholderText || null),
+    isEdited: keepLocalEdit ? true : (item?.lastMessage?.isEdited || item?.isEdited || inherit?.isEdited || false),
+    editedAt: keepLocalEdit ? baseLastMessage.editedAt : (item?.lastMessage?.editedAt || item?.editedAt || inherit?.editedAt || null),
+    isDeleted: keepLocalDelete ? true : (item?.lastMessage?.isDeleted || inherit?.isDeleted || false),
+    deletedFor: keepLocalDelete ? 'everyone' : (item?.lastMessage?.deletedFor || inherit?.deletedFor || null),
+    placeholderText: keepLocalDelete ? baseLastMessage.placeholderText : (item?.lastMessage?.placeholderText || inherit?.placeholderText || null),
     type: item?.lastMessageType || item?.lastMessage?.type || item?.lastMessage?.messageType || baseLastMessage?.type || 'text',
     createdAt: item?.lastMessageAt || item?.lastMessage?.createdAt || fallbackTimestamp || baseLastMessage?.createdAt || Date.now(),
     senderId: item?.lastMessageSender || item?.lastMessage?.senderId || baseLastMessage?.senderId || null,
     status,
     // Carry call render details (media/outcome) so the chat-list preview stays
     // perspective/outcome-aware on the chat:list:update path too.
-    call: item?.lastMessage?.call || item?.lastMessage?.callDetails || baseLastMessage?.call || null,
+    call: item?.lastMessage?.call || item?.lastMessage?.callDetails || inherit?.call || null,
   };
 };
 
@@ -1453,6 +1474,10 @@ const reducer = (state, action) => {
           }
         : {
             ...existingLastMsg,
+            // A NEW message must not inherit the previous one's delete/edit
+            // flags — the spread above made a fresh message render as
+            // "This message was deleted" after the peer deleted the one before.
+            ...(isSameLastMessage ? {} : FRESH_LAST_MESSAGE_FLAGS),
             id: message.id || message.messageId || existingLastMsg?.id || null,
             messageId: message.messageId || message.id || existingLastMsg?.messageId || null,
             serverMessageId: message.serverMessageId || message.messageId || message.id || existingLastMsg?.serverMessageId || null,
@@ -1618,6 +1643,7 @@ const reducer = (state, action) => {
 
       const lastMessage = {
         ...(existing.lastMessage || {}),
+        ...(isSameOutgoing ? {} : FRESH_LAST_MESSAGE_FLAGS),
         id: message.id || message.messageId || existing?.lastMessage?.id || null,
         messageId: message.messageId || message.id || existing?.lastMessage?.messageId || null,
         serverMessageId: message.serverMessageId || message.messageId || message.id || existing?.lastMessage?.serverMessageId || null,
@@ -3938,6 +3964,10 @@ export function RealtimeChatProvider({ children }) {
 
     const onChatListUpdate = (payload) => {
       chatListUpdateQueueRef.current.push(payload);
+      // A deleted last message also lands in SQLite (not just the preview).
+      if (payload?.item?.lastMessage?.isDeleted === true) {
+        healDeletedLastMessages([{ chatId: payload.chatId, ...payload.item }], stateRef.current?.currentUserId);
+      }
 
       // INSTANT FLUSH for the active chat — batching this means the user
       // sees their own chat preview update 90ms late, which feels janky.
@@ -4256,7 +4286,15 @@ export function RealtimeChatProvider({ children }) {
     socket.on('message:cancel:scheduled:response', onScheduledCancelled);
 
     // Handle message sent ACK — update chat list for BOTH scheduled and normal messages
-    const onSentAckForChatList = (payload) => {
+    const onSentAckForChatList = (rawPayload) => {
+      // socket.io hands the SAME object to every listener. This handler strips
+      // isScheduled below; doing that on the shared object made the open
+      // chat's own scheduled-ack handler (useChatLogic onScheduledSentAck,
+      // registered later) see isScheduled:false and bail — the delivered
+      // bubble kept its clock until the chat was reopened. Work on a copy.
+      const payload = (rawPayload && typeof rawPayload === 'object')
+        ? { ...rawPayload, ...(rawPayload.data && typeof rawPayload.data === 'object' ? { data: { ...rawPayload.data } } : {}) }
+        : rawPayload;
       const source = unwrapPayload(payload);
       const chatId = normalizeId(source?.chatId || source?.roomId || source?.chat || source?.data?.chatId);
       const groupId = normalizeId(source?.groupId || source?.data?.groupId);
@@ -4319,6 +4357,10 @@ export function RealtimeChatProvider({ children }) {
 
       // For scheduled messages: strip schedule flags
       if (source?.isScheduled) {
+        // The delivery ack carries no clientMessageId, so the reconcile above
+        // never ran for it: move the stored row off 'scheduled' here, or it
+        // keeps its clock until that chat is opened and synced.
+        if (messageId) ChatDatabase.clearScheduleData(messageId, 'sent').catch(() => {});
         if (source) { source.isScheduled = false; source.scheduleTime = null; source.status = 'sent'; }
         if (source?.data) { source.data.isScheduled = false; source.data.scheduleTime = null; }
       }
@@ -4805,6 +4847,7 @@ export function RealtimeChatProvider({ children }) {
       if (now - lastFgCatchupAt < 5000) return;
       lastFgCatchupAt = now;
       onConnectCatchup();
+      onConnectScheduledSync(); // throttled inside; picks up a cancel done on another device
     });
     // Network-regain catchup: if internet drops and returns while the app
     // stays FOREGROUNDED, socket.io usually reconnects (→ 'connect' fires),
@@ -4832,6 +4875,23 @@ export function RealtimeChatProvider({ children }) {
     };
     socket.on('connect', onConnectMuteSync);
     if (socket.connected) onConnectMuteSync();
+    // Pending scheduled messages live only on the server + the sender's
+    // SQLite; restore them after a reinstall / on a new phone and drop ones
+    // cancelled on another device. See utils/scheduledListSync.
+    const onConnectScheduledSync = () => {
+      waitForSocketAuth().then((ok) => {
+        if (!ok) return;
+        const uid = stateRef.current?.currentUserId;
+        if (uid) { syncPendingScheduled(socket, uid); return; }
+        // Boot: the socket can authenticate before the store knows the user.
+        setTimeout(() => {
+          const later = stateRef.current?.currentUserId;
+          if (later && socket.connected) syncPendingScheduled(socket, later);
+        }, 4000);
+      }).catch(() => {});
+    };
+    socket.on('connect', onConnectScheduledSync);
+    if (socket.connected) onConnectScheduledSync();
     socket.on('message:delivered', onMessageDelivered);
     socket.on('message:delivered:response', onMessageDeliveredResponse);
     socket.on('message:seen', onMessageSeen);
@@ -5300,6 +5360,17 @@ export function RealtimeChatProvider({ children }) {
       ChatDatabase.markChatLastMessageDeleted(chatId, messageId, placeholderText).catch(() => {});
     };
     socket.on('group:message:deleted', onGroupMessageDeleteForChatList);
+
+    // ─── 1:1 MESSAGE DELETE-FOR-EVERYONE (SQLite, app-wide) ───
+    // useChatLogic only hears deletes while THAT chat is open; a delete that
+    // arrived on the chat list never reached SQLite, so reopening the chat
+    // still showed the message. See utils/privateDeleteSync.
+    const onPrivateDeleteForStore = (payload) => {
+      applyEveryoneDeleteEvent(payload, stateRef.current?.currentUserId);
+    };
+    socket.on('message:delete', onPrivateDeleteForStore);
+    socket.on('message:delete:everyone', onPrivateDeleteForStore);
+    socket.on('message:deleted', onPrivateDeleteForStore);
 
     // ─── GROUP SOCKET LISTENERS ───
 
@@ -5991,6 +6062,7 @@ export function RealtimeChatProvider({ children }) {
       () => { try { fgCatchupSub.remove(); } catch (_) { /* */ } },
       () => { try { netCatchupSub(); } catch (_) { /* */ } },
       () => socket.off('connect', onConnectMuteSync),
+      () => socket.off('connect', onConnectScheduledSync),
       () => socket.off('message:delivered', onMessageDelivered),
       () => socket.off('message:seen', onMessageSeen),
       () => socket.off('message:read', onMessageRead),
@@ -6037,6 +6109,9 @@ export function RealtimeChatProvider({ children }) {
       () => socket.off('group:message:new', onGroupMessageNew),
       () => socket.off('group:message:received', onGroupMessageNew),
       () => socket.off('group:message:deleted', onGroupMessageDeleteForChatList),
+      () => socket.off('message:delete', onPrivateDeleteForStore),
+      () => socket.off('message:delete:everyone', onPrivateDeleteForStore),
+      () => socket.off('message:deleted', onPrivateDeleteForStore),
       () => socket.off('group:joined', onGroupJoined),
       () => socket.off('group:left', onGroupLeft),
       () => socket.off('group:member:joined', onGroupMemberJoined),
@@ -6275,6 +6350,7 @@ export function RealtimeChatProvider({ children }) {
     });
     ChatCache.setChats(chats || []);
     dispatch({ type: 'HYDRATE_CHATS', payload: chats || [] });
+    try { healDeletedLastMessages(chats, stateRef.current?.currentUserId); } catch (_) { /* best-effort */ }
     const tempMap = {};
     (chats || []).forEach((chat) => {
       const chatId = normalizeId(chat?.chatId || chat?._id);

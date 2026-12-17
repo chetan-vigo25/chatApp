@@ -511,9 +511,17 @@ const ChatInputBar = React.memo(React.forwardRef(function ChatInputBar({
   onToggleViewOnce,
   onSubmit,
   onSchedule,
+  canSchedule,
   mentionSuggestionsNode,
 }, ref) {
   const hasContent = Boolean(text.trim() || pendingMedia);
+  // Long-press Send → schedule. Text only: message:schedule carries text and
+  // nothing else, so an attachment / reply / edit would be silently dropped.
+  const scheduleEnabled = Boolean(canSchedule && onSchedule && text.trim() && !pendingMedia && !isSearching);
+  const openSchedulePicker = useCallback(() => {
+    try { Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium); } catch (_) { /* */ }
+    setShowSchedulePicker(true);
+  }, []);
   const showAttachment = !hasContent;
   const [showSchedulePicker, setShowSchedulePicker] = useState(false);
   // Composer pill surface. It used to be theme.colors.cardBackground for both
@@ -789,13 +797,14 @@ const ChatInputBar = React.memo(React.forwardRef(function ChatInputBar({
       <Animated.View style={{ marginLeft: 8, transform: [{ scale: submitScale }] }}>
         <TouchableOpacity
           onPress={onSubmit}
-          // onLongPress={hasContent ? () => setShowSchedulePicker(true) : undefined}
+          onLongPress={scheduleEnabled ? openSchedulePicker : undefined}
           delayLongPress={400}
           onPressIn={handlePressInSubmit}
           onPressOut={handlePressOutSubmit}
           disabled={isSearching}
           accessibilityRole="button"
           accessibilityLabel={hasContent ? 'Send message' : 'Record voice message'}
+          accessibilityHint={scheduleEnabled ? 'Long press to schedule this message' : undefined}
           activeOpacity={0.85}
           style={{
             width: 52,
@@ -8403,9 +8412,12 @@ export default function ChatScreen({ navigation, route }) {
         { ...msg, serverMessageId: serverActionId || undefined },
         { chat: editPolicyChat, myUserId: currentUserId, isOwn },
       ),
-      canInfo: isOwn && !isDeleted && Boolean(serverActionId),
+      // Nothing to report for a message that has not been sent yet.
+      canInfo: isOwn && !isDeleted && !isScheduled && Boolean(serverActionId),
       canReport: !isOwn && !isDeleted,
-      canCancelSchedule: isScheduled && isOwn,
+      // Past its time the server has delivered (or is delivering) it and
+      // refuses the cancel (INVALID_STATUS).
+      canCancelSchedule: isScheduled && isOwn && !(Date.parse(msg?.scheduleTime || msg?.payload?.scheduleTime || '') <= Date.now()),
       canReact: !isDeleted && !isScheduled,
     };
   }, [currentUserId, editPolicyChat, isBusiness]);
@@ -8549,8 +8561,9 @@ export default function ChatScreen({ navigation, route }) {
     }
 
     // Delete is really two actions — the prompt offers "for me" / "for
-    // everyone" rather than the card carrying both rows.
-    rows.push({
+    // everyone" rather than the card carrying both rows. Not on a pending
+    // scheduled message: only Cancel stops the server's delivery.
+    if (!caps.canCancelSchedule) rows.push({
       id: 'delete',
       label: 'Delete',
       icon: 'trash-outline',
@@ -8685,7 +8698,8 @@ export default function ChatScreen({ navigation, route }) {
             // Copy allowed whenever the message has any text — including a media caption.
             const hasCopyableText = Boolean(selMsg?.text && String(selMsg.text).trim().length > 0) && !isViewOnceSel;
             const canReport = selectedMessage.length === 1 && selMsg && !isOwnMsg && !selMsg?.isDeleted;
-            const canCancelSchedule = selectedMessage.length === 1 && (selMsg?.status === 'scheduled' || selMsg?.status === 'processing') && isOwnMsg;
+            const canCancelSchedule = selectedMessage.length === 1 && (selMsg?.status === 'scheduled' || selMsg?.status === 'processing') && isOwnMsg
+              && !(Date.parse(selMsg?.scheduleTime || selMsg?.payload?.scheduleTime || '') <= Date.now());
             return (
               // Selection actions only — the count lives in the header's own
               // selection bar, and the icons stay compact so a fully-loaded
@@ -9401,6 +9415,7 @@ export default function ChatScreen({ navigation, route }) {
             onToggleViewOnce={() => setPendingMedia((prev) => (prev ? { ...prev, viewOnce: !prev.viewOnce } : prev))}
             onSubmit={handleSubmitInput}
             onSchedule={scheduleMessage}
+            canSchedule={!editingMessage && !replyTarget && !pendingMedia}
             mentionSuggestionsNode={isGroupChat ? (
               <MentionSuggestions
                 suggestions={mentionSuggestions}

@@ -230,6 +230,25 @@ const _readQuery = async (fn) => {
   }
 };
 
+// This user's own still-pending scheduled rows, across all chats. Used by
+// utils/scheduledListSync to reconcile against the server's
+// message:scheduled:list (restore after reinstall, drop ones cancelled on
+// another device). Read-only.
+const getPendingScheduledRows = async (senderId) => {
+  if (!senderId) return [];
+  try {
+    const rows = await _readQuery((db) => db.getAllAsync(
+      `SELECT * FROM messages WHERE sender_id = $s AND status IN ('scheduled', 'processing')`,
+      { $s: String(senderId) },
+    ));
+    return (rows || []).map(rowToMsg).filter(Boolean);
+  } catch (e) {
+    console.warn('[ChatDB] getPendingScheduledRows error:', e?.message);
+    return [];
+  }
+};
+
+
 const MAX_INIT_ATTEMPTS = 6;
 
 // Fire-and-forget telemetry: record the outcome of EACH init so recurrence of
@@ -1590,6 +1609,24 @@ const pickCallFields = (payload, callDetails) => {
  * Actually run the INSERT SQL. Uses reply columns if available, falls back to base.
  */
 const _runInsert = async (db, msg, _retried = false) => {
+  // A delete-for-everyone that landed before this row existed (see
+  // _pendingEveryoneDeletes) — write the row as deleted, never the original.
+  const pendingDel = !msg?.isDeleted ? _pendingEveryoneDeleteFor(msg) : null;
+  if (pendingDel) {
+    msg = {
+      ...msg,
+      isDeleted: true,
+      deletedFor: 'everyone',
+      deletedBy: pendingDel.by,
+      placeholderText: pendingDel.ph,
+      text: pendingDel.ph,
+      type: 'system',
+      mediaUrl: null,
+      mediaType: null,
+      previewUrl: null,
+      localUri: null,
+    };
+  }
   let id = msg.serverMessageId || msg.id || msg.tempId || `unknown_${Date.now()}`;
 
   // CRITICAL: If we're about to insert a temp row, check if a server-confirmed version
@@ -1632,6 +1669,10 @@ const _runInsert = async (db, msg, _retried = false) => {
   let existingMentionsInPayload = null;
   let existingCallInPayload = null;
   let existingTemplateInPayload = null;
+  // A delivered scheduled message keeps its "Scheduled <time>" label
+  // (payload.wasScheduled + scheduleTimeLabel, written by clearScheduleData).
+  // The server copy carries neither, so a sync re-upsert used to drop it.
+  let existingSchedInPayload = null;
   // Business-API template layout (header/body/footer). Top-level on the wire,
   // payload-only here; carried forward like statusPreview.
   const incomingTemplate = (msg.templateParts && typeof msg.templateParts === 'object')
@@ -1659,9 +1700,18 @@ const _runInsert = async (db, msg, _retried = false) => {
         if (Array.isArray(ep?.mentions) && ep.mentions.length) existingMentionsInPayload = ep.mentions;
         if (isCallRow) existingCallInPayload = pickCallFields(ep, null);
         if (ep?.templateParts && typeof ep.templateParts === 'object') existingTemplateInPayload = ep.templateParts;
+        if (ep?.wasScheduled) existingSchedInPayload = { wasScheduled: true, ...(ep.scheduleTimeLabel ? { scheduleTimeLabel: ep.scheduleTimeLabel } : {}) };
       }
     } catch {}
   }
+  // The server keeps isScheduled:true on a scheduled message forever, also
+  // after delivering it (with scheduledSentAt + a sent/delivered/read status).
+  // Writing that flag back re-armed the clock and dropped the
+  // "Scheduled <time>" label clearScheduleData had kept.
+  const schedDueMs = Date.parse(msg.scheduleTime || '');
+  const schedPending = Boolean(msg.isScheduled) && !msg.scheduledSentAt && !existingSchedInPayload
+    && !(['sent', 'delivered', 'read', 'seen'].includes(String(msg.status || '').toLowerCase())
+      && Number.isFinite(schedDueMs) && schedDueMs <= Date.now());
 
   // Reply id to persist. The server's `replyTo` is the quoted message's Mongo
   // _id, which matches no local row (rows are keyed by the UUID messageId); a
@@ -1686,7 +1736,14 @@ const _runInsert = async (db, msg, _retried = false) => {
     ...(msg.isForwarded ? { isForwarded: true, _isForwarded: true } : {}),
     ...(msg.forwardedFrom ? { forwardedFrom: msg.forwardedFrom, _forwardedFrom: msg.forwardedFrom } : {}),
     // Preserve scheduled message data in payload
-    ...(msg.isScheduled ? { isScheduled: true, scheduleTime: msg.scheduleTime, scheduleTimeLabel: msg.scheduleTimeLabel } : {}),
+    ...(schedPending ? { isScheduled: true, scheduleTime: msg.scheduleTime, scheduleTimeLabel: msg.scheduleTimeLabel } : {}),
+    ...(!schedPending && (msg.wasScheduled || existingSchedInPayload)
+      ? {
+        wasScheduled: true,
+        ...((msg.scheduleTimeLabel || existingSchedInPayload?.scheduleTimeLabel)
+          ? { scheduleTimeLabel: msg.scheduleTimeLabel || existingSchedInPayload.scheduleTimeLabel } : {}),
+      }
+      : {}),
     // Group system messages ("X added Y") carry a structured event so each
     // viewer can render the NAMES from their own address book. The payload is
     // an explicit allowlist, so without this line the event is dropped on the
@@ -2022,7 +2079,22 @@ const _preserveLocalState = async (db, msg) => {
     // Only clearScheduleData() or updateMessageStatus() should transition scheduled → sent
     if ((existing.status === 'scheduled' || existing.status === 'processing') && msg.status !== 'scheduled' && msg.status !== 'processing') {
       const existPayload = parseJSON(existing.payload);
-      if (existPayload?.isScheduled) {
+      // ...unless it is the server reporting the DELIVERY: scheduleTime has
+      // passed and the server says sent/delivered/read. The sender missed the
+      // message:sent:ack (app closed at delivery time) — protecting the row
+      // here left a clock icon, and a Cancel the server refuses, forever.
+      const dueMs = Date.parse(existPayload?.scheduleTime || '');
+      const deliveredNow = ['sent', 'delivered', 'read', 'seen'].includes(String(msg.status || '').toLowerCase())
+        && Number.isFinite(dueMs) && dueMs <= Date.now();
+      if (deliveredNow) {
+        merged = {
+          ...msg,
+          isScheduled: false,
+          scheduleTime: null,
+          wasScheduled: true,
+          scheduleTimeLabel: existPayload?.scheduleTimeLabel || null,
+        };
+      } else if (existPayload?.isScheduled) {
         merged = { ...msg, status: existing.status, isScheduled: true, scheduleTime: existPayload.scheduleTime, scheduleTimeLabel: existPayload.scheduleTimeLabel };
       }
     }
@@ -2739,8 +2811,39 @@ const registerDeletedForMe = async (messageId) => {
   await _persistDeletedForMe();
 };
 
+// Delete-for-everyone that may arrive BEFORE its row is written (the insert of
+// a message deleted seconds after it arrived can still be queued behind a slow
+// write). markMessageDeleted's UPDATE then matches nothing and the late insert
+// would store the original text. _runInsert consults this map and writes the
+// row as deleted instead. In-memory, short-lived: the race window is seconds.
+const PENDING_DELETE_TTL_MS = 10 * 60 * 1000;
+const _pendingEveryoneDeletes = new Map(); // id -> { by, ph, at }
+
+const _notePendingEveryoneDelete = (messageId, deletedBy, placeholderText) => {
+  const now = Date.now();
+  for (const [k, v] of _pendingEveryoneDeletes) {
+    if (now - v.at > PENDING_DELETE_TTL_MS) _pendingEveryoneDeletes.delete(k);
+  }
+  _pendingEveryoneDeletes.set(String(messageId), {
+    by: deletedBy || null,
+    ph: placeholderText || 'This message was deleted',
+    at: now,
+  });
+};
+
+const _pendingEveryoneDeleteFor = (msg) => {
+  if (!_pendingEveryoneDeletes.size || !msg) return null;
+  for (const v of [msg.serverMessageId, msg.messageId, msg.id, msg.tempId]) {
+    if (v == null) continue;
+    const hit = _pendingEveryoneDeletes.get(String(v));
+    if (hit && Date.now() - hit.at <= PENDING_DELETE_TTL_MS) return hit;
+  }
+  return null;
+};
+
 const markMessageDeleted = async (messageId, deletedBy, placeholderText) => {
   if (!messageId) return;
+  _notePendingEveryoneDelete(messageId, deletedBy, placeholderText);
   await runExclusive(async () => {
     const db = await getDB();
     await db.runAsync(
@@ -2756,6 +2859,7 @@ const markMessageDeleted = async (messageId, deletedBy, placeholderText) => {
 // upsert can't un-delete; this UPDATE can.
 const restoreDeletedMessage = async (messageId, restored = {}) => {
   if (!messageId) return;
+  _pendingEveryoneDeletes.delete(String(messageId));
   await runExclusive(async () => {
     const db = await getDB();
     await db.runAsync(
@@ -4736,7 +4840,7 @@ export default {
   markSendRefused,
   getFrequentChatIds,
   applyMediaAttached,
-  getDB, upsertMessage, upsertMessages, acknowledgeMessage, updateMessageStatus, clearScheduleData,
+  getDB, upsertMessage, upsertMessages, acknowledgeMessage, updateMessageStatus, clearScheduleData, getPendingScheduledRows,
   loadMessages, loadMessagesWithReplies, getMessage, messageExists, findTempRowByContent, findPendingRowByMediaId, getLatestMessage, getLatestSenderName, patchCallDetails, getLatestSeq, getRecentSeqHole, getOldestSeq, isHistoryFullyLoaded, setHistoryFullyLoaded, getAllChatIds, getChatActivityMap, getOldestMessageTimestamp, getMessageCount, searchMessages, getClearedAt, getClearedAtSync,
   markMessageDeleted, deleteMessageForMe, restoreDeletedMessage, clearChat, deduplicateChat,
   registerDeletedForMe, isDeletedForMe, ensureDeletedForMeLoaded,
