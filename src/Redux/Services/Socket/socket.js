@@ -826,6 +826,8 @@ const attachCoreSocketListeners = (navigation) => {
 
     if (reason === 'io server disconnect') {
       requestSocketReauthentication('server_disconnect', navigation).catch(() => {});
+    } else if (reason !== 'io client disconnect') {
+      scheduleInCallReconnect(reason);
     }
   });
 
@@ -1259,7 +1261,7 @@ export const subscribeSocketState = (callback) => {
   return () => socketStateSubscribers.delete(callback);
 };
 
-export const emitSocketEvent = (event, payload = {}, ack = undefined, { queueIfOffline = true } = {}) => {
+export const emitSocketEvent = (event, payload = {}, ack = undefined, { queueIfOffline = true, priority = false, dedupeKey = null } = {}) => {
   // Emits are held until the server has confirmed `authenticated` for this
   // connection — a pre-auth emit is rejected NOT_AUTHENTICATED and lost.
   // Queued events flush from the 'authenticated' handler (or the compat
@@ -1270,10 +1272,29 @@ export const emitSocketEvent = (event, payload = {}, ack = undefined, { queueIfO
   }
 
   if (queueIfOffline) {
-    if (pendingEmitQueue.length >= MAX_PENDING_EMIT) {
-      pendingEmitQueue.shift();
+    // A newer copy of the same logical emit replaces the queued one (the call
+    // accept retry re-emits every ~2 s while the socket is still coming up —
+    // without this every retry would flush as its own call:accept).
+    if (dedupeKey) {
+      for (let i = pendingEmitQueue.length - 1; i >= 0; i -= 1) {
+        if (pendingEmitQueue[i]?.dedupeKey === dedupeKey) pendingEmitQueue.splice(i, 1);
+      }
     }
-    pendingEmitQueue.push({ event, payload, ack });
+    if (pendingEmitQueue.length >= MAX_PENDING_EMIT) {
+      // Overflow drops the oldest ORDINARY emit — never a call signal.
+      const victim = pendingEmitQueue.findIndex((q) => !q?.priority);
+      pendingEmitQueue.splice(victim >= 0 ? victim : 0, 1);
+    }
+    const entry = { event, payload, ack, priority: !!priority, dedupeKey: dedupeKey || null };
+    if (entry.priority) {
+      // Call signals flush BEFORE everything else queued (a backlog of chat
+      // emits must not delay the answer), FIFO among themselves.
+      let at = 0;
+      while (at < pendingEmitQueue.length && pendingEmitQueue[at]?.priority) at += 1;
+      pendingEmitQueue.splice(at, 0, entry);
+    } else {
+      pendingEmitQueue.push(entry);
+    }
   }
 
   return false;
@@ -1452,6 +1473,60 @@ const setupNetworkReconnect = (navigation) => {
     console.warn('network reconnect wiring skipped (non-fatal):', e?.message);
   }
   return () => { try { unsub(); } catch (_) { /* */ } };
+};
+
+// ── In-call fast reconnect (server handoff 2026-12-19, item 2) ──────────────
+// During a call the app socket carries the call's signalling (accept / end /
+// the server's own call events). socket.io's backoff can sit up to
+// reconnectionDelayMax (7 s) per attempt, and a phone took ~35 s to come back
+// mid-call (Dec 18, transport close → forced close → ping timeout). While a
+// call is live, retry every 2 s ourselves instead. connectSocketSafely never
+// sends a second CONNECT on a socket that is already connecting.
+let socketCallActive = false;
+let inCallReconnectTimer = null;
+const IN_CALL_RECONNECT_FIRST_MS = 300;
+const IN_CALL_RECONNECT_EVERY_MS = 2000;
+
+const clearInCallReconnect = () => {
+  if (inCallReconnectTimer) { clearTimeout(inCallReconnectTimer); inCallReconnectTimer = null; }
+};
+
+function scheduleInCallReconnect(reason) {
+  if (!socketCallActive || inCallReconnectTimer) return;
+  if (reason) console.log('📞 socket dropped during a call — fast reconnect', { reason });
+  const tick = (delay) => {
+    inCallReconnectTimer = setTimeout(() => {
+      inCallReconnectTimer = null;
+      if (!socketCallActive || !socket || socket.connected) return;
+      if (!reauthPromise) {
+        try { connectSocketSafely(socket); } catch (_) { /* socket.io keeps retrying too */ }
+      }
+      tick(IN_CALL_RECONNECT_EVERY_MS);
+    }, delay);
+  };
+  tick(IN_CALL_RECONNECT_FIRST_MS);
+}
+
+/** CallProvider tells the socket layer whether a call is live (ringing/connecting/active). */
+export const setSocketCallActive = (on) => {
+  socketCallActive = !!on;
+  if (!socketCallActive) { clearInCallReconnect(); return; }
+  if (socket && !socket.connected) scheduleInCallReconnect('call became active with the socket down');
+};
+
+/**
+ * Bring the app socket up NOW for a call action, whatever the AppState (a
+ * CallKit answer runs with the app in the background, where nothing else
+ * starts or reconnects it). Never waits for the connection; idempotent.
+ */
+export const ensureSocketForCall = async (fallbackDeviceInfo = null) => {
+  try {
+    if (!socket) { await initSocket(currentDeviceInfo || fallbackDeviceInfo, currentNavigation); return; }
+    if (socket.connected || reauthPromise) return;
+    connectSocketSafely(socket);
+  } catch (e) {
+    console.warn('ensureSocketForCall failed:', e?.message || e);
+  }
 };
 
 export const setupAppStateListener = (navigation) => {

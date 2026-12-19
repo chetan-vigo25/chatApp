@@ -58,12 +58,12 @@ import { playRingtone, playRingback, stopRingtone } from './services/ringtoneSer
 import nativeCall from './services/nativeCallService';
 import { registerVoipPush } from './services/voipPushService';
 import {
-  ringCall, cancelCall, acceptCallSignal, rejectCallSignal, endCallSignal,
+  ringCall, cancelCall, acceptCallSignal, ensureCallSocket, rejectCallSignal, endCallSignal,
   registerCallSignalListeners, pullPendingCalls, syncCallState, buildCallDeviceInfo, emitRinging,
   conferenceInvite, conferenceMedia, conferenceState, conferenceEnd, conferenceRemove,
   conferenceAccept, conferenceReject, conferenceLeave,
 } from './services/callSignalService';
-import { subscribeSocketState } from '../Redux/Services/Socket/socket';
+import { subscribeSocketState, setSocketCallActive } from '../Redux/Services/Socket/socket';
 // CALL_PUSH_EVENTS lives in its own dep-free module; callNotifee resolves its
 // native backends lazily (requireOptionalNativeModule + try/catch require), so
 // these imports are safe even in Expo Go — the functions simply no-op when no
@@ -84,7 +84,7 @@ import {
   displayRingReminderNotification,
   setShowWhenLockedNative, displayMissedCallNotification, setCallActiveNative,
   nativeOwnsIncomingRing,
-  peekInitialCallLaunch, hideCallLaunchCover,
+  peekInitialCallLaunch, hideCallLaunchCover, wasIncomingCallEnded,
 } from '../firebase/callNotifee';
 import { notifyIncomingCall } from './services/callNotifyService';
 import ColdStartCallCover from './components/ColdStartCallCover';
@@ -564,7 +564,14 @@ export const CallProvider = ({ children }) => {
   // until the live call UI takes over. No-op on iOS / normal launches (peek → null).
   const [coldStartCall, setColdStartCall] = useState(() => {
     if (Platform.OS !== 'android') return null;
-    try { return peekInitialCallLaunch(); } catch (_) { return null; }
+    try {
+      const c = peekInitialCallLaunch();
+      // Only a live ring (older native builds return any action, even a dead one).
+      if (!c || (c.action !== 'incoming' && c.action !== 'accept')) return null;
+      if (wasIncomingCallEnded(c.callId)) return null;
+      if (__DEV__) console.log('[CALL][APP][cover] cold-start cover shown', { action: c.action, callId: c.callId });
+      return c;
+    } catch (_) { return null; }
   });
 
   useEffect(() => { stateRef.current = state; }, [state]);
@@ -573,6 +580,12 @@ export const CallProvider = ({ children }) => {
   // holding when this tree unmounts is the last real one. That snapshot is what
   // a call swiped out of Recents is restored from when the user re-opens the app.
   useEffect(() => { callSession.publish(state); }, [state]);
+  // Socket layer: retry the app socket fast while a call is live (handoff
+  // 2026-12-19 item 2 — socket.io's own backoff left a mid-call drop down ~35 s).
+  const socketCallLive = state.status === CALL_STATUS.OUTGOING
+    || state.status === CALL_STATUS.INCOMING || state.status === CALL_STATUS.ACTIVE;
+  useEffect(() => { setSocketCallActive(socketCallLive); }, [socketCallLive]);
+  useEffect(() => () => setSocketCallActive(false), []);
   useEffect(() => { engineReadyRef.current = engineReady; }, [engineReady]);
   useEffect(() => { authedRef.current = !!isAuthenticated; }, [isAuthenticated]);
   // Ring start time for the current incoming call (diagnostics: how fast a ring
@@ -1031,16 +1044,29 @@ export const CallProvider = ({ children }) => {
   // Retire the cold-start call cover once the real call state has mounted (status
   // left IDLE → CallOverlay is now up), or after a safety timeout so a stale
   // launch intent (call already over) can never leave the cover stuck (APP-14).
+  //
+  // The cover has no buttons (the real controls belong to CallOverlay), so it
+  // must never outlive the ring it stands for (user report 2026-12-19: a
+  // button-less "Incoming voice call" screen stayed up). Also retired when:
+  //  - the ring was cancelled / declined (native cancel memory: the caller hung
+  //    up while the app was cold-starting — the call state never mounts);
+  //  - the app is booted and authenticated, the launch action has been handed
+  //    to the call layer, and still no call state 6 s later (stale / refused).
   useEffect(() => {
     if (!coldStartCall) return undefined;
-    if (state.status !== CALL_STATUS.IDLE) {
-      hideCallLaunchCover();
-      setColdStartCall(null);
-      return undefined;
-    }
-    const t = setTimeout(() => { hideCallLaunchCover(); setColdStartCall(null); }, 15000);
-    return () => clearTimeout(t);
-  }, [coldStartCall, state.status]);
+    const retire = (why) => {
+      if (__DEV__) console.log('[CALL][APP][cover] cold-start cover retired:', why, { callId: coldStartCall.callId });
+      hideCallLaunchCover(); setColdStartCall(null);
+    };
+    if (state.status !== CALL_STATUS.IDLE) { retire(`call state ${state.status}`); return undefined; }
+    if (wasIncomingCallEnded(coldStartCall.callId)) { retire('ring cancelled/declined'); return undefined; }
+    const hard = setTimeout(() => retire('15s safety timeout'), 15000);
+    const poll = setInterval(() => {
+      if (wasIncomingCallEnded(coldStartCall.callId)) retire('ring cancelled/declined');
+    }, 1000);
+    const booted = isAuthenticated ? setTimeout(() => retire('booted, no call state after 6s'), 6000) : null;
+    return () => { clearTimeout(hard); clearInterval(poll); if (booted) clearTimeout(booted); };
+  }, [coldStartCall, state.status, isAuthenticated]);
 
 
   // Show-over-the-keyguard ONLY during a call. Idle → off, so locking the phone
@@ -2749,6 +2775,10 @@ export const CallProvider = ({ children }) => {
         // and end only if the app plane never answered in it.
         if (snap.answeredAt || snap.accepted || snap.status === CALL_STATUS.ACTIVE) {
           if (__DEV__) console.log('[CALL][APP] media-plane decline after answer — ignored (sibling device)');
+          // The decline still stopped our media dial. If the callee has not
+          // joined yet (killed app whose fresh engine just registered), dial
+          // again or they are never rung and the call dies on Connecting.
+          if (snap.direction === 'outgoing' && !snap.remoteJoined) sendCmd({ cmd: CMD.RESUME_DIAL });
           break;
         }
         {
@@ -3344,9 +3374,26 @@ export const CallProvider = ({ children }) => {
       conferenceAccept({ callId: snap.signalId, operationId: conferenceOpIdRef.current })
         .catch(() => {});
     }
+    // The socket may not be up at all — a CallKit answer from the lock screen
+    // keeps the app in the BACKGROUND, where nothing else starts or reconnects
+    // it. Kick it now; the accept below queues until it authenticates.
+    ensureCallSocket().catch(() => {});
     (async () => {
-      for (let attempt = 0; attempt < 3; attempt += 1) {
-        if (attempt) await new Promise((r) => setTimeout(r, 900 * attempt));
+      // Retry until the server ACKs. A timed-out ack is NOT a success (server
+      // handoff 2026-12-19): the backend never learned the call was answered
+      // and cut it at its ~42 s ring timeout while both people were talking.
+      // Stop on a real ack, answeredElsewhere, ended — or the call ending.
+      const acceptStartedAt = Date.now();
+      const RETRY_GAP_MS = 2000;
+      const RETRY_WINDOW_MS = 40000;
+      for (let attempt = 0; ; attempt += 1) {
+        if (attempt) {
+          if (Date.now() - acceptStartedAt > RETRY_WINDOW_MS) {
+            console.warn('[CALL][APP][accept] call:accept never acknowledged by the server within', RETRY_WINDOW_MS, 'ms');
+            return;
+          }
+          await new Promise((r) => setTimeout(r, RETRY_GAP_MS));
+        }
         const live = stateRef.current;
         if (live.status === CALL_STATUS.ENDED || live.status === CALL_STATUS.IDLE) return;
         try {
@@ -3402,8 +3449,16 @@ export const CallProvider = ({ children }) => {
           // We genuinely LOST a multi-device race — clear our accepted marker so
           // the companion `call:cancelled-elsewhere` is allowed to dismiss us.
           if (ack?.answeredElsewhere) { myAcceptedCallRef.current = { id: null, ts: 0 }; return; }
-          const unattributed = ack && !ack.timedOut && (ack.ok === false || ack.callId === null);
-          if (!unattributed) return; // attributed (or optimistic no-ack) — done
+          if (!ack || ack.timedOut) {
+            // Never reached the server (socket down / not authenticated yet) or
+            // no answer from it: keep the socket coming up and send again.
+            if (__DEV__) console.log('[CALL][APP][accept] call:accept not acknowledged — retrying', { attempt, sentLive: !!ack?.sentLive });
+            ensureCallSocket().catch(() => {});
+            continue;
+          }
+          const unattributed = ack.ok === false || ack.callId === null;
+          if (!unattributed) return; // attributed — done
+          if (attempt >= 2) return; // server answered but cannot attribute: as before, 3 tries
           if (__DEV__) console.log('[CALL][APP][accept] call:accept not attributed by server — retrying', { attempt, ack });
         } catch (_) { /* retry */ }
       }
@@ -4835,7 +4890,10 @@ export const CallProvider = ({ children }) => {
       // after the answer (otherwise the caller hangs on "Connecting…" too).
       armConnectWatchdog();
     }
-  }, [clearRingTimeout, armConnectWatchdog]);
+    // A media-plane decline may have landed BEFORE this accept (inside its
+    // grace) and stopped the media dial. Resume it; no-op if it is alive.
+    if (!snap.isGroup && !snap.remoteJoined) sendCmd({ cmd: CMD.RESUME_DIAL });
+  }, [clearRingTimeout, armConnectWatchdog, sendCmd]);
 
   // Server-authoritative end-of-ring (XR-1 / APP-4). The backend ring timer fired
   // before either side hung up. Previously the caller's end-of-ring depended ONLY

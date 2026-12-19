@@ -44,10 +44,19 @@ const PENDING_IN_STALE_MS = 60000;
 // ("call lagte hi declined", observed live: instant declineCall, no ring).
 const DECLINED_PEER_GUARD_MS = 4000;
 
-const CAM_ENCODINGS = [
-  { scaleResolutionDownBy: 4, maxBitrate: 150000 },
-  { scaleResolutionDownBy: 2, maxBitrate: 500000 },
-  { scaleResolutionDownBy: 1, maxBitrate: 1200000 },
+// Camera capture + simulcast (media-server audit 2026-12-17). VP8 is
+// software-encoded on iOS: 720p30 with a 1.2 Mbps top layer ran hot and
+// dropped frames. Capture 540p at 24 fps; a 1:1 call needs only two layers
+// (360p / 540p), a group keeps a small 180p layer for the grid tiles.
+const CAM_CAPTURE = { width: 960, height: 540, frameRate: 24 };
+const CAM_ENCODINGS_1TO1 = [
+  { scaleResolutionDownBy: 1.5, maxBitrate: 300000, maxFramerate: 24 },
+  { scaleResolutionDownBy: 1, maxBitrate: 900000, maxFramerate: 24 },
+];
+const CAM_ENCODINGS_GROUP = [
+  { scaleResolutionDownBy: 3, maxBitrate: 150000, maxFramerate: 15 },
+  { scaleResolutionDownBy: 1.5, maxBitrate: 400000, maxFramerate: 24 },
+  { scaleResolutionDownBy: 1, maxBitrate: 900000, maxFramerate: 24 },
 ];
 
 // Explicit voice-processing constraints — react-native-webrtc defaults most of
@@ -150,6 +159,8 @@ export default class NativeCallingSDK {
     this._acceptedFrom = null;  // 1:1 peerId whose call we accepted (dedupe post-accept reasserts)
     this._acceptedId = null;    // 1:1 callId accepted; waiting for callAccepted
     this._room = null;          // { roomId, groupId, callId, media, joined }
+    this._userMicOff = false;   // user's own mute (toggleMic) — see _userTrackOff
+    this._userCamOff = false;   // user's own camera-off (toggleCamera)
     // Bumped by hangup()/disconnect(). A GROUP/conference accept signals first
     // (joinGroupCall) and only assigns _room when that round trip resolves — up to
     // ~12s later behind _waitSocket. A teardown inside that window finds _room
@@ -887,6 +898,26 @@ export default class NativeCallingSDK {
     });
   }
 
+  // Caller, 1:1: the callee answered on the APP plane but our media dial is
+  // gone — a media-plane callDeclined cleared it. Live repro 2026-12-19: killed
+  // iPhone answered on the lock screen; its fresh engine registered ~1s later
+  // and the media server declined the pending call that was parked on the
+  // killed app's dead registration. The caller stopped dialing, the new
+  // registration was never rung, and the callee's media-ring watchdog cut the
+  // call ~22s later. Re-arm the dial loop so the next callUser reaches the new
+  // registration (the callee's parked accept takes it from there).
+  resumeDial() {
+    const target = this._dialTarget;
+    if (!target || this._acceptedId) return false;
+    if (this._room && !this._room.preAnswer) return false; // call is live
+    if (this._out || this._retryTimer) return false;        // dial still alive
+    this._lastDialAt = 0;
+    this._log(`resuming media dial to ${target} (answered on the app plane, media dial was dropped)`);
+    this._armRetry(() => this._dial1to1Tick(target));
+    this._dial1to1Tick(target);
+    return true;
+  }
+
   // EVENT-driven redial. The retry loop runs on setInterval, and Android pauses
   // JS timers while the activity is paused — so a caller who locked the phone /
   // pocketed it right after dialing never re-dialed, and a callee that came
@@ -1307,6 +1338,8 @@ export default class NativeCallingSDK {
     if (this._screenStream) { try { this._screenStream.getTracks().forEach((t) => t.stop()); } catch (_) {} }
     this._screenStream = null;
     this._room = null;
+    this._userMicOff = false;
+    this._userCamOff = false;
     this._pendingProducers = [];
     this._pendingStreamEmits = [];
     this._mediaDown = false;
@@ -1329,7 +1362,7 @@ export default class NativeCallingSDK {
     const { mediaDevices } = webrtc;
     const wantVideo = this._media === 'video';
     const constraints = wantVideo
-      ? { audio: AUDIO_CONS, video: { facingMode: this._facing, width: 1280, height: 720, frameRate: 30 } }
+      ? { audio: AUDIO_CONS, video: { facingMode: this._facing, ...CAM_CAPTURE } }
       : { audio: AUDIO_CONS, video: false };
     let attempt = mediaDevices.getUserMedia(constraints);
     if (wantVideo) {
@@ -1619,6 +1652,24 @@ export default class NativeCallingSDK {
     }
   }
 
+  // The user's mute / camera-off as last set through toggleMic / toggleCamera.
+  // A media rebuild re-produces the same track on a NEW producer, and the
+  // pre-answer promote resumes every producer — both left the server-side
+  // producer un-paused while the user was muted, so the other side showed
+  // "unmuted" / a black tile instead of camera-off. Kept as explicit flags,
+  // NOT read off track.enabled: the mic producer uses mediasoup's default
+  // disableTrackOnPause, so the pre-answer privacy pause itself disables the
+  // track and would read as "user muted" — the caller then stayed silent.
+  _userTrackOff(kind) {
+    return kind === 'camera' ? this._userCamOff === true : this._userMicOff === true;
+  }
+
+  _pauseIfUserOff(pr, kind) {
+    if (!pr || pr.closed || !this._userTrackOff(kind)) return;
+    try { pr.pause(); } catch (_) {}
+    this._syncProducerState(pr).catch(() => {});
+  }
+
   // End the pre-answer privacy hold: bind the callId and un-pause the
   // producers. Reached from callAccepted, OR from the first peer track we
   // consume while still pre-answer — the callee only joins the room after
@@ -1643,7 +1694,8 @@ export default class NativeCallingSDK {
     ['mic', 'camera'].forEach((k) => {
       const pr = this._producers[k];
       if (pr && !pr.closed) {
-        try { pr.resume(); } catch (_) {}
+        // Keep a mute / camera-off the user set while it rang.
+        if (this._userTrackOff(k)) { try { pr.pause(); } catch (_) {} } else { try { pr.resume(); } catch (_) {} }
         // STATE-SYNC (not raw retry): this is the single message that
         // un-mutes the caller for the whole call — and a stale queued
         // pause must never be able to land after it.
@@ -1670,7 +1722,7 @@ export default class NativeCallingSDK {
     const audio = this._localStream ? this._localStream.getAudioTracks()[0] : null;
     if (audio && !this._producers.mic) {
       chain = chain.then(() => this._produceMic(audio)
-        .then((pr) => { this._producers.mic = pr; this._pauseIfPreAnswer(pr); }));
+        .then((pr) => { this._producers.mic = pr; this._pauseIfPreAnswer(pr); this._pauseIfUserOff(pr, 'mic'); }));
     }
     if (this._media === 'video') {
       const video = this._localStream ? this._localStream.getVideoTracks()[0] : null;
@@ -1680,7 +1732,7 @@ export default class NativeCallingSDK {
           const vp8 = codecs.find((c) => String(c.mimeType).toLowerCase() === 'video/vp8') || null;
           const opts = {
             track: video,
-            encodings: CAM_ENCODINGS,
+            encodings: (this._room && this._room.groupId) ? CAM_ENCODINGS_GROUP : CAM_ENCODINGS_1TO1,
             codecOptions: { videoGoogleStartBitrate: 1000 },
             // Pausing the producer (the pre-answer privacy hold while it rings)
             // must NOT disable the local track: mediasoup-client's default
@@ -1697,7 +1749,7 @@ export default class NativeCallingSDK {
             appData: { source: 'camera' },
           };
           if (vp8) opts.codec = vp8;
-          return this._sendTransport.produce(opts).then((pr) => { this._producers.camera = pr; this._pauseIfPreAnswer(pr); });
+          return this._sendTransport.produce(opts).then((pr) => { this._producers.camera = pr; this._pauseIfPreAnswer(pr); this._pauseIfUserOff(pr, 'camera'); });
         });
       }
     }
@@ -1916,7 +1968,15 @@ export default class NativeCallingSDK {
 
   _restartIceOn(t) {
     this._req('restartIce', { transportId: t.id })
-      .then((r) => t.restartIce({ iceParameters: r.iceParameters }))
+      .then(async (r) => {
+        // A2 (server call audit): the ack may carry FRESH TURN credentials —
+        // the join-time ones expire, so a restart late in a long call could
+        // not relay. Apply them before the restart; old servers omit the field.
+        if (r && Array.isArray(r.iceServers) && r.iceServers.length && typeof t.updateIceServers === 'function') {
+          try { await t.updateIceServers({ iceServers: r.iceServers }); } catch (e) { this._log(`ICE servers update failed ${t.direction}: ${e && e.message}`); }
+        }
+        return t.restartIce({ iceParameters: r.iceParameters });
+      })
       .then(() => this._log(`ICE restarted ${t.direction}`))
       .catch((e) => this._log(`ICE restart failed ${t.direction}: ${e && e.message}`));
   }
@@ -1958,6 +2018,7 @@ export default class NativeCallingSDK {
   }
 
   toggleMic(on) {
+    this._userMicOff = !on;
     const p = this._producers.mic;
     // Track-level enable ALWAYS (mute works even before the producer exists).
     if (this._localStream) {
@@ -1971,6 +2032,7 @@ export default class NativeCallingSDK {
   }
 
   toggleCamera(on) {
+    this._userCamOff = !on;
     const p = this._producers.camera;
     if (!p || p.closed) {
       // Camera ON with no producer covers TWO cases with the same mechanics:
@@ -2045,7 +2107,7 @@ export default class NativeCallingSDK {
     const webrtc = getWebrtc();
     if (!webrtc) return Promise.reject(new Error('react-native-webrtc unavailable'));
     const { mediaDevices } = webrtc;
-    return mediaDevices.getUserMedia({ video: { facingMode: this._facing } })
+    return mediaDevices.getUserMedia({ video: { facingMode: this._facing, ...CAM_CAPTURE } })
       .catch((e) => {
         this._log(`upgrade facingMode capture failed (${e && e.name}) — retrying without constraint`);
         return mediaDevices.getUserMedia({ video: true });

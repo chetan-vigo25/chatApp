@@ -56,12 +56,22 @@ export function toLocalScheduledRow(row, currentUserId) {
   };
 }
 
-// Pure decision step (unit-tested): what to write and what to cancel.
+// With `includeFailed` the server also lists schedules it could not deliver.
+// Such a row is never shown as pending: the matching local row is marked failed.
+export const isFailedServerRow = (row) => {
+  const st = String(row?.status || row?.scheduleStatus || '').toLowerCase();
+  return st === 'failed' || st === 'error';
+};
+
+// Pure decision step (unit-tested): what to write, cancel and mark failed.
 export function planScheduledSync({ serverRows, hasMore, localRows, currentUserId, now = Date.now() }) {
   const upserts = [];
   const cancels = [];
+  const failed = [];
   const serverIds = new Set();
   let lastDueMs = -Infinity;
+  const failedRows = (serverRows || []).filter(isFailedServerRow);
+  serverRows = (serverRows || []).filter((r) => !isFailedServerRow(r));
   for (const r of serverRows || []) {
     const local = toLocalScheduledRow(r, currentUserId);
     if (!local) continue;
@@ -89,7 +99,16 @@ export function planScheduledSync({ serverRows, hasMore, localRows, currentUserI
     upserts.push(local);
   }
 
+  const failedIds = new Set();
+  for (const r of failedRows) {
+    const id = idOf(r?.messageId || r?._id || r?.id);
+    if (id) failedIds.add(id);
+    if (r?.clientMessageId) failedIds.add(String(r.clientMessageId));
+  }
+  const isFailedLocal = (m) => [m.id, m.serverMessageId, m.tempId].some((i) => i && failedIds.has(String(i)));
+
   for (const m of localRows || []) {
+    if (isFailedLocal(m)) { failed.push(m); continue; }
     const sid = m.serverMessageId || (isTempId(m.id) ? null : m.id);
     if (!sid || serverIds.has(String(sid))) continue;
     const due = Date.parse(m.scheduleTime || '');
@@ -99,6 +118,6 @@ export function planScheduledSync({ serverRows, hasMore, localRows, currentUserI
     if (now - born < LOCAL_GRACE_MS) continue;               // may still be in flight
     cancels.push(m);
   }
-  return { upserts, cancels };
+  return { upserts, cancels, failed };
 }
 

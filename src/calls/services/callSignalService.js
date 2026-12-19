@@ -171,17 +171,38 @@ export const cancelCall = ({ callId, toUserIds, cause }) => {
 // on a cold boot), so the caller would keep hearing RINGING even though the
 // callee answered. Callers use this to retry. A no-ack timeout resolves
 // optimistically so an old server can never block the call.
+//
+// A timeout is NOT a success (server handoff 2026-12-19): on a CallKit cold /
+// background answer the socket is not up yet, the emit only sits in the queue,
+// and the backend never learned the call was answered — it timed the ring out
+// (~42 s) and cut a call both people were talking on. `timedOut` + `sentLive`
+// let the caller retry. The queued copy is a priority emit (flushes before
+// chat backlog) and is replaced, not duplicated, by the next retry.
 const ACCEPT_ACK_TIMEOUT_MS = 4000;
 export const acceptCallSignal = ({ callId, callerId }) => new Promise((resolve) => {
   let settled = false;
-  const done = (res) => { if (!settled) { settled = true; resolve(res || { ok: true, timedOut: true }); } };
+  let sentLive = false;
+  const done = (res) => { if (!settled) { settled = true; resolve(res || { ok: true, timedOut: true, sentLive }); } };
   if (__DEV__) console.log('[CALL][APP][signal] → emit call:accept', { callId, callerId });
-  emitSocketEvent('call:accept', { callId, callerId }, (res) => {
+  sentLive = emitSocketEvent('call:accept', { callId, callerId }, (res) => {
     if (__DEV__) console.log('[CALL][APP][signal] ← call:accept ACK', res);
     done(res);
-  });
-  setTimeout(() => done({ ok: true, timedOut: true }), ACCEPT_ACK_TIMEOUT_MS);
+  }, { priority: true, dedupeKey: 'call:accept' } /* one incoming call at a time; the id may be learned between retries */) === true;
+  setTimeout(() => done({ ok: true, timedOut: true, sentLive }), ACCEPT_ACK_TIMEOUT_MS);
 });
+
+// Start / reconnect the app socket for a call action, in ANY AppState (a
+// CallKit answer runs in the background, where nothing else brings it up).
+export const ensureCallSocket = async () => {
+  try {
+    const { ensureSocketForCall } = require('../../Redux/Services/Socket/socket');
+    await ensureSocketForCall({
+      osName: Device.osName || (Platform.OS === 'ios' ? 'iOS' : 'Android'),
+      appVersion: Constants?.expoConfig?.version || '1.0.0',
+      brand: Device.brand || Device.manufacturer || 'unknown',
+    });
+  } catch (_) { /* best-effort */ }
+};
 
 export const rejectCallSignal = ({ callId, callerId, cause }) => {
   if (__DEV__) console.log('[CALL][APP][signal] → emit call:reject', { callId, callerId, cause });

@@ -130,6 +130,11 @@ class NativeCallEngine {
           return;
         }
 
+        case CMD.RESUME_DIAL: {
+          if (this._sdk && this._sdk.resumeDial()) this._log('media dial resumed after app-plane accept');
+          return;
+        }
+
         case CMD.START_CALL: {
           if (!this._sdk) {
             this._post(EVT.CONNECT_ERROR, { message: 'engine had no SDK at dial time' });

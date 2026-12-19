@@ -71,6 +71,12 @@ export const CMD = {
   // every fresh ring from the caller as a "duplicate", so the accept can never
   // reconcile ({ peerId }). Native engine only; the WebView engine ignores it.
   RELEASE_PEER_RING: 'releasePeerRing',
+  // Caller side, 1:1: the callee ANSWERED on the app plane but the media dial
+  // was dropped (a media-plane callDeclined, e.g. the server clearing the
+  // killed callee's stale registration the moment their fresh one connects).
+  // Re-arm the media dial loop so the callee's new registration gets rung.
+  // No-op while a dial is alive or the room is live. Native engine only.
+  RESUME_DIAL: 'resumeDial',
 };
 
 // Engine → RN events (SDK passthroughs + engine/control results)

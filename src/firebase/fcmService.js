@@ -6,7 +6,7 @@ import { setPushToken } from '../Redux/Services/Socket/socket';
 import { navigateToChat, getCurrentRouteSnapshot, getActiveChatFromRoute } from '../Redux/Services/navigationService';
 import { CALL_PUSH_EVENTS, isStaleCallPush } from './callEvents';
 import { displayIncomingCallNotifee, cancelIncomingCallNotifee, isNotifeeCallAvailable, displayMissedCallNotification, watchCallActionsHeadless, wasIncomingCallEnded } from './callNotifee';
-import { isAvailable as isNativeCallKitAvailable, dismissIncoming as dismissCallKitIncoming } from '../calls/services/nativeCallService';
+import { isAvailable as isNativeCallKitAvailable, dismissIncoming as dismissCallKitIncoming, wasAnsweredHere as wasCallKitAnsweredHere } from '../calls/services/nativeCallService';
 import { displayGroupedMessage, isMessageGroupingAvailable, clearMessageNotification, removeMessageFromNotification, updateMessageInNotification } from './messageNotification';
 import { isPushForUser, ACTION_REPLY, ACTION_MARK_READ } from '../utils/messagePushPolicy';
 import { handleMessageNotificationAction } from './messageNotificationActions';
@@ -332,14 +332,32 @@ const presentIncomingCallNotification = async (data) => {
 // iOS presents the call via scheduleNotificationAsync, not notifee). Used by the
 // `call_cancel` push so the caller hanging up clears the callee's notification on
 // both platforms.
-const dismissIncomingCallNotification = async (callId, uuid = null) => {
+// B4 (server call audit): a `call_cancel` push is fanned out to EVERY device of
+// the callee — the "answered elsewhere" cancel included — and may name the
+// device that won the answer. That device must never tear down its own live
+// call: only its leftover ring notifications are cleared.
+const cancelIsForAnotherDevice = async (callId, uuid, data) => {
+  try { if (wasCallKitAnsweredHere(callId, uuid)) return true; } catch (_) { /* no CallKit */ }
+  const winner = data && (data.winnerDeviceId || data.answeredDeviceId || data.acceptedDeviceId);
+  if (!winner) return false;
+  try {
+    const mine = await AsyncStorage.getItem('deviceId');
+    return !!mine && String(mine) === String(winner);
+  } catch (_) { return false; }
+};
+
+const dismissIncomingCallNotification = async (callId, uuid = null, data = null) => {
+  const keepLiveCall = await cancelIsForAnotherDevice(callId, uuid, data);
+  if (keepLiveCall) console.log('[FCM] call_cancel for a call answered on THIS device — keeping the call, clearing ring only');
   // iOS: the RING itself is a CALLKIT call (the VoIP push reported it natively)
   // — clearing notifications alone left CallKit RINGING/VIBRATING the full
   // window after the caller hung up ("instant cut kiya phir bhi meri side
   // call aati rahi"). End the CallKit ring first, as remote-ended, so iOS
   // dismisses it exactly like a caller hang-up. Uses the push's uuid when
   // carried; falls back to the uuid the VoIP push registered in the JS map.
-  try { dismissCallKitIncoming(callId, uuid); } catch (_) { /* CallKit backend */ }
+  if (!keepLiveCall) {
+    try { dismissCallKitIncoming(callId, uuid); } catch (_) { /* CallKit backend */ }
+  }
   try { await cancelIncomingCallNotifee(callId); } catch (_) { /* android backend */ }
   try {
     const presented = await Notifications.getPresentedNotificationsAsync();
@@ -1022,7 +1040,7 @@ export const registerBackgroundHandler = () => {
       // (a killed/backgrounded callee never got the call:cancelled socket event,
       // so without this the ringing notification lingers / arrives for a dead call).
       if (remoteMessage?.data?.type === 'call_cancel') {
-        await dismissIncomingCallNotification(remoteMessage.data.callId, remoteMessage.data.uuid || null);
+        await dismissIncomingCallNotification(remoteMessage.data.callId, remoteMessage.data.uuid || null, remoteMessage.data);
         return;
       }
 
@@ -1110,7 +1128,7 @@ export const initializeNotifications = () => {
     if (await handleNotificationClearPush(remoteMessage?.data)) return;
     // Caller hung up / timed out → dismiss the incoming-call notification.
     if (remoteMessage?.data?.type === 'call_cancel') {
-      dismissIncomingCallNotification(remoteMessage.data.callId, remoteMessage.data.uuid || null).catch(() => {});
+      dismissIncomingCallNotification(remoteMessage.data.callId, remoteMessage.data.uuid || null, remoteMessage.data).catch(() => {});
       return;
     }
     // A call push in the foreground → drive the live ringing overlay directly

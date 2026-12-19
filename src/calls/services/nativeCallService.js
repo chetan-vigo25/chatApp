@@ -149,6 +149,8 @@ export const registerCallUuid = (callId, uuid) => {
   idToUuid[key] = u;
   uuidToId[u] = key;
   clearSelfEnded(u);
+  // NOT clearing liveAnswered here: on a killed iPhone the replayed CallKit
+  // answer lands BEFORE the push's uuid is registered.
 };
 
 const callIdForUuid = (uuid) => uuidToId[String(uuid || '')] || null;
@@ -178,6 +180,7 @@ const forget = (callId) => {
     delete uuidToId[u];
     displayedIncoming.delete(u);
     answeredUuids.delete(String(u).toLowerCase());
+    clearLiveAnswered(u);
     const pend = pendingStart.get(String(u).toLowerCase());
     if (pend) { if (pend.timer) clearTimeout(pend.timer); pendingStart.delete(String(u).toLowerCase()); }
   }
@@ -197,6 +200,32 @@ const forget = (callId) => {
 // uuids we have already filed a CXAnswerCallAction for — see answerIncomingCall.
 const answeredUuids = new Map(); // uuid(lower) → ts
 const ANSWERED_TTL_MS = 30000;
+
+// uuids THIS device answered and that are still live (B4, server call audit).
+// A `call_cancel` push carries the cancel for EVERY device of the callee —
+// including "answered elsewhere" sent to the device that itself answered —
+// and dismissIncoming() ends a CallKit call by uuid whatever its state, so a
+// late or misrouted cancel push used to hang up the call the user was in.
+// Cleared when the call ends here (forget) or the uuid rings again.
+const liveAnswered = new Map(); // uuid(lower) → ts
+const LIVE_ANSWERED_TTL_MS = 3 * 60 * 60 * 1000;
+const markLiveAnswered = (uuid) => {
+  const k = String(uuid || '').toLowerCase();
+  if (!k) return;
+  const now = Date.now();
+  liveAnswered.set(k, now);
+  for (const [x, ts] of liveAnswered) if (now - ts > LIVE_ANSWERED_TTL_MS) liveAnswered.delete(x);
+};
+const clearLiveAnswered = (uuid) => { liveAnswered.delete(String(uuid || '').toLowerCase()); };
+/** True when the CallKit call for this callId/uuid was answered on THIS device and is not over. */
+export const wasAnsweredHere = (callId, uuid) => {
+  const cands = [uuid, idToUuid[String(callId || '')]].filter(Boolean);
+  const now = Date.now();
+  return cands.some((u) => {
+    const ts = liveAnswered.get(String(u).toLowerCase());
+    return !!ts && now - ts <= LIVE_ANSWERED_TTL_MS;
+  });
+};
 
 const selfEnded = new Map(); // uuid → ts
 const SELF_ENDED_TTL_MS = 15000;
@@ -280,6 +309,7 @@ export const displayIncomingCall = (callId, handle, name, hasVideo = false, hand
     if (displayedIncoming.has(u)) return; // same call, already ringing natively
     if (displayedIncoming.size > 0) return; // another incoming is live — never stack a 2nd CallKit call
     clearSelfEnded(u);
+    clearLiveAnswered(u);
     displayedIncoming.set(u, now);
     RNCallKeep.displayIncomingCall(u, String(handle || name || 'call'), name || 'Incoming call', handleType || 'generic', !!hasVideo);
   } catch (_) { /* no-op */ }
@@ -401,6 +431,7 @@ export const answerIncomingCall = (callId) => {
   for (const [k, ts] of answeredUuids) if (now - ts > ANSWERED_TTL_MS) answeredUuids.delete(k);
   if (answeredUuids.has(key)) return;
   answeredUuids.set(key, now);
+  markLiveAnswered(u);
   try { RNCallKeep.answerIncomingCall(u); } catch (_) { /* no-op */ }
 };
 
@@ -556,6 +587,11 @@ export const registerEvents = (handlers = {}) => {
   if (!isAvailable()) return () => {};
   const answer = ({ callUUID }) => {
     markCallEvent('callkit:answer', { uuid: String(callUUID || ''), callId: callIdForUuid(callUUID) });
+    markLiveAnswered(callUUID);
+    // Bring the app socket up at once (server handoff 2026-12-19): a lock-screen
+    // answer leaves the app in the BACKGROUND, where nothing else starts it, so
+    // call:accept never reached the backend and it cut the call at ~42 s.
+    try { require('./callSignalService').ensureCallSocket().catch(() => {}); } catch (_) { /* */ }
     return handlers.onAnswer && handlers.onAnswer(callIdForUuid(callUUID));
   };
   // Forward an endCall ONLY for the call's CURRENT uuid. CallKit can fire endCall
@@ -698,6 +734,7 @@ export default {
   endCall,
   endAllCalls,
   dismissIncoming,
+  wasAnsweredHere,
   resetAll,
   registerEvents,
   knownUuidFor,

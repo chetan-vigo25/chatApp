@@ -723,6 +723,8 @@ class ExpoCallUiModule : Module() {
     val action = intent.getStringExtra(EXTRA_CALL_ACTION) ?: return null
     val callId = intent.getStringExtra(EXTRA_CALL_ID) ?: return null
     intent.removeExtra(EXTRA_CALL_ACTION)
+    // A Recents re-launch / long-dead ring must not replay as a call action.
+    if (isStaleCallIntent(intent)) return null
     // Stripping the marker hides this launch from isFreshCallLaunch, so remember
     // it here for the keyguard backstop (wasRecentCallLaunch).
     noteCallLaunch(callId)
@@ -741,6 +743,15 @@ class ExpoCallUiModule : Module() {
   // full-screen / body tap, ≤90s old — comfortably past the 40s ring window).
   // Pre-timestamp launches (older builds' pending intents) count as fresh only
   // while the un-consumed action marker is still present.
+  // A call launch intent that no longer means "a ring is happening now":
+  // re-delivered from Recents (process restart restores the original intent)
+  // or stamped longer ago than the 90 s ring backstop.
+  private fun isStaleCallIntent(intent: Intent): Boolean {
+    if ((intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return true
+    val ts = intent.getLongExtra(EXTRA_CALL_LAUNCH_TS, 0L)
+    return ts != 0L && System.currentTimeMillis() - ts > 90_000L
+  }
+
   private fun isFreshCallLaunch(intent: Intent?): Boolean {
     if (intent?.getStringExtra(EXTRA_CALL_ACTION) == null) return false
     val ts = intent.getLongExtra(EXTRA_CALL_LAUNCH_TS, 0L)
@@ -755,6 +766,15 @@ class ExpoCallUiModule : Module() {
     if (intent == null) return null
     val action = intent.getStringExtra(EXTRA_CALL_ACTION) ?: return null
     val callId = intent.getStringExtra(EXTRA_CALL_ID) ?: return null
+    // Only a LIVE ring paints the "Incoming call" cover. A stale intent — the
+    // task re-launched from Recents (Android re-delivers the ORIGINAL launch
+    // intent, extras and all, after the process died), a ring older than the
+    // ring window, a call already cancelled/declined, or an ongoing-call tap —
+    // painted a button-less "Incoming voice call" screen for a call that no
+    // longer existed (user report 2026-12-19).
+    if (action != "incoming" && action != "accept") return null
+    if (isStaleCallIntent(intent)) return null
+    if (wasCancelled(callId)) return null
     return mapOf(
       "action" to action,
       "callId" to callId,

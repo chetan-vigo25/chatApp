@@ -122,3 +122,15 @@ test('an empty server list cancels every eligible future row', () => {
   assert.equal(upserts.length, 0);
   assert.deepEqual(cancels.map((m) => m.id).sort(), ['a', 'b']);
 });
+
+test('includeFailed: a failed server row marks the local row failed, never restores or cancels it', () => {
+  const { upserts, cancels, failed } = planScheduledSync({
+    serverRows: [srv('ok', 60), { ...srv('bad', -5), status: 'failed' }, { ...srv('ghost', 30), status: 'failed' }],
+    hasMore: false,
+    localRows: [local('ok', 60), local('bad', -5)],
+    currentUserId: ME, now: NOW,
+  });
+  assert.deepEqual(failed.map((m) => m.id), ['bad']);
+  assert.equal(upserts.length, 0); // 'ghost' is not resurrected as pending
+  assert.equal(cancels.length, 0);
+});

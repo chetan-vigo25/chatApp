@@ -4261,9 +4261,11 @@ export default function useChatLogic({ navigation, route }) {
     const sub = DeviceEventEmitter.addListener(SCHEDULED_SYNC_EVENT, (payload) => {
       const cid = payload?.chatId;
       if (!cid || !chatIdRef.current || String(cid) !== String(chatIdRef.current)) return;
-      const gone = new Set((payload?.cancelled || []).map(String));
+      const cancelledIds = (payload?.cancelled || []).map(String);
+      cancelledIds.forEach((id) => cancelledMsgIdsRef.current.add(id));
+      // Failed schedules leave the pending list too, but stay in the thread.
+      const gone = new Set([...cancelledIds, ...(payload?.failed || []).map(String)]);
       if (gone.size) {
-        gone.forEach((id) => cancelledMsgIdsRef.current.add(id));
         setScheduledMessages((prev) => {
           const next = prev.filter((m) => ![m.id, m.serverMessageId, m.tempId].some((i) => i && gone.has(String(i))));
           return next.length !== prev.length ? next : prev;

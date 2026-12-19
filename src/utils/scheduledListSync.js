@@ -39,7 +39,7 @@ const requestList = (socket) => new Promise((resolve) => {
   let done = false;
   const timer = setTimeout(() => { if (!done) { done = true; resolve(null); } }, ACK_TIMEOUT_MS);
   try {
-    socket.emit(LIST_EVENT, { limit: LIST_LIMIT }, (ack) => {
+    socket.emit(LIST_EVENT, { limit: LIST_LIMIT, includeFailed: true }, (ack) => {
       if (done) return;
       done = true;
       clearTimeout(timer);
@@ -59,7 +59,7 @@ async function runSync(socket, currentUserId) {
     return null;
   }
   const localRows = await ChatDatabase.getPendingScheduledRows(currentUserId);
-  const { upserts, cancels } = planScheduledSync({
+  const { upserts, cancels, failed } = planScheduledSync({
     serverRows: ack.data.messages,
     hasMore: ack.data.hasMore === true,
     localRows,
@@ -68,7 +68,7 @@ async function runSync(socket, currentUserId) {
 
   const touched = new Map(); // chatId → { added: [], cancelled: [] }
   const touch = (cid) => {
-    if (!touched.has(cid)) touched.set(cid, { added: [], cancelled: [] });
+    if (!touched.has(cid)) touched.set(cid, { added: [], cancelled: [], failed: [] });
     return touched.get(cid);
   };
   if (upserts.length) {
@@ -81,11 +81,17 @@ async function runSync(socket, currentUserId) {
     await ChatDatabase.clearScheduleData(m.serverMessageId || m.id, 'cancelled');
     touch(String(m.chatId)).cancelled.push(...ids);
   }
+  for (const m of failed) {
+    const ids = [...new Set([m.id, m.serverMessageId, m.tempId].filter(Boolean).map(String))];
+    // eslint-disable-next-line no-await-in-loop
+    await ChatDatabase.clearScheduleData(m.serverMessageId || m.id, 'failed');
+    touch(String(m.chatId)).failed.push(...ids);
+  }
   touched.forEach((v, chatId) => {
     DeviceEventEmitter.emit(SCHEDULED_SYNC_EVENT, { chatId, ...v });
   });
   console.log('[ScheduledSync] server pending:', ack.data.messages.length,
-    '| restored:', upserts.length, '| cancelled elsewhere:', cancels.length,
+    '| restored:', upserts.length, '| cancelled elsewhere:', cancels.length, '| failed:', failed.length,
     ack.data.hasMore ? '| hasMore' : '');
   return { restored: upserts.length, cancelled: cancels.length, serverCount: ack.data.messages.length };
 }
