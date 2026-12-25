@@ -20,6 +20,7 @@ import { BACKEND_URL } from '@env';
 import { apiCall } from '../Config/Https';
 import { refreshAccessToken } from '../services/sessionManager';
 import { getAccessToken } from '../services/secureTokenStore';
+import NetInfo from '@react-native-community/netinfo';
 
 // 12MB (was 48MB). A single multipart POST cannot survive a connection drop —
 // a 35MB video on a flaky production uplink restarted from byte 0 on every
@@ -80,6 +81,66 @@ const getAuthToken = async () => {
 
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// ── Network-loss handling (WhatsApp/Telegram behaviour) ─────────────────────
+// Losing the network mid-upload is NOT a failure. The old loop burned its
+// 5-try budget in ~31s, threw "chunked upload failed at offset N" (❌ WARN),
+// and every such cycle ate one of the queue's 4 retries — a long outage ended
+// in "Failed • Tap to retry". Now, when a request fails at the transport level
+// and the device is offline, the loop simply WAITS for connectivity (NetInfo
+// event, no server polling) and continues from the same offset. The ring
+// stays frozen at its percent the whole time.
+const NETWORK_WAIT_MAX_MS = 10 * 60 * 1000;
+// Heartbeat while waiting: the caller's 90s stall watchdog counts progress
+// events, so re-emit the frozen offset now and then to keep it from treating
+// "waiting for network" as a dead transfer.
+const NETWORK_WAIT_HEARTBEAT_MS = 15000;
+
+// A request that never got an HTTP answer. apiCall({silent}) rejects with the
+// server's body when there was a response and with the axios error otherwise.
+const isTransportError = (e) => {
+  if (!e || e.response) return false;
+  if (e.isAxiosError === true) return true;
+  const code = String(e.code || '');
+  if (code === 'ERR_NETWORK' || code === 'ECONNABORTED' || code === 'ETIMEDOUT') return true;
+  return /network error|network request failed|timed? ?out|connection (was )?lost|offline|not connected|unable to resolve host/i
+    .test(String(e.message || ''));
+};
+
+const isDeviceOffline = async () => {
+  try {
+    const s = await NetInfo.fetch();
+    return s?.isConnected === false || s?.isInternetReachable === false;
+  } catch {
+    return false;
+  }
+};
+
+// Resolves 'online' | 'interrupted' (pause/cancel tapped) | 'timeout'.
+const waitForNetwork = ({ shouldStop, onHeartbeat }) => new Promise((resolve) => {
+  let done = false;
+  let unsubscribe = null;
+  const finish = (result) => {
+    if (done) return;
+    done = true;
+    try { unsubscribe?.(); } catch { /* best-effort */ }
+    clearInterval(stopTimer);
+    clearInterval(heartbeatTimer);
+    clearTimeout(capTimer);
+    resolve(result);
+  };
+  // Local flag check only (pause/cancel taps) — no network traffic.
+  const stopTimer = setInterval(() => { if (shouldStop()) finish('interrupted'); }, 250);
+  const heartbeatTimer = setInterval(() => { try { onHeartbeat?.(); } catch { /* best-effort */ } }, NETWORK_WAIT_HEARTBEAT_MS);
+  const capTimer = setTimeout(() => finish('timeout'), NETWORK_WAIT_MAX_MS);
+  try {
+    unsubscribe = NetInfo.addEventListener((s) => {
+      if (s?.isConnected === true && s?.isInternetReachable !== false) finish('online');
+    });
+  } catch {
+    finish('online');
+  }
+});
+
 // Use the server's chunkSize EXACTLY. The old version rounded it down to a
 // multiple of 3 "for base64 alignment" — but FileSystem.readAsStringAsync's
 // position/length are BYTE offsets (each chunk is independently base64-encoded
@@ -101,6 +162,9 @@ const getSessionStatus = async (sessionId) => {
   // helper used to drop them).
   return {
     receivedBytes: Number(data?.receivedBytes || 0),
+    // The session's fixed part size — a resume MUST cut chunks to exactly this
+    // (S3 multipart), and the persisted queue row never carried it.
+    chunkSize: Number(data?.chunkSize || 0),
     completed: data?.completed === true,
     media: data?.media || null,
   };
@@ -173,25 +237,74 @@ export const uploadFileInChunks = async ({
   };
   const reportSession = (sessionId, offset) => {
     if (typeof onSession === 'function') {
-      try { onSession({ sessionId, uri, offset }); } catch {}
+      try { onSession({ sessionId, uri, offset, chunkSize, totalBytes }); } catch {}
+    }
+  };
+
+  const stopRequested = () => {
+    try { if (typeof isPaused === 'function' && isPaused() === true) return true; } catch { /* ignore */ }
+    return Boolean(signal && signal.aborted);
+  };
+  const stopError = () => new Error(signal && signal.aborted ? 'upload cancelled' : 'upload paused');
+
+  // Offline → wait for the network (no budget burnt). Returns true when the
+  // caller should simply try again; throws on pause/cancel; returns false when
+  // the device looks ONLINE (the caller's normal backoff/budget applies) or the
+  // wait hit its cap.
+  const awaitNetworkIfOffline = async (heartbeatOffset) => {
+    if (!(await isDeviceOffline())) return false;
+    console.log('[CHUNK] network lost — waiting to resume at offset', heartbeatOffset);
+    const r = await waitForNetwork({
+      shouldStop: stopRequested,
+      onHeartbeat: () => reportProgress(heartbeatOffset),
+    });
+    if (r === 'interrupted') throw stopError();
+    if (r === 'online') {
+      console.log('[CHUNK] network back — resuming at offset', heartbeatOffset);
+      reportProgress(heartbeatOffset);
+      return true;
+    }
+    return false;
+  };
+
+  // Session init / status calls: a transport failure is retried (waiting out
+  // an offline spell) instead of failing the send — this is the exact path of
+  // the "Network Error" at the start of a send.
+  const callWithNetworkRetry = async (fn, heartbeatOffset = 0) => {
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        return await fn();
+      } catch (e) {
+        if (!isTransportError(e) || attempt >= 4) throw e;
+        if (stopRequested()) throw stopError();
+        const waited = await awaitNetworkIfOffline(heartbeatOffset);
+        if (!waited) await wait(chunkRetryDelay(attempt));
+      }
     }
   };
 
   let sessionId = session?.sessionId || null;
   let chunkSize = DEFAULT_CHUNK_SIZE;
   let offset = 0;
+  let resumedChunkSize = 0;
 
   // Resume a persisted session if the server still knows it.
   if (sessionId) {
     try {
-      const status = await getSessionStatus(sessionId);
+      const status = await callWithNetworkRetry(() => getSessionStatus(sessionId), Number(session?.offset || 0));
       // Session already finalized (duplicate complete answered idempotently).
       if (status?.completed && status?.media) {
         reportProgress(totalBytes);
         return { statusCode: 200, success: true, data: status.media };
       }
       offset = Number(status?.receivedBytes || 0);
-    } catch {
+      resumedChunkSize = Number(status?.chunkSize || 0);
+    } catch (e) {
+      // Only a SERVER answer (404/410 — expired/unknown session) means start
+      // fresh. A network failure here used to land in this same catch and
+      // silently restart a half-sent video from byte 0; now it fails the
+      // attempt (retryable) and the next one resumes the same session.
+      if (isTransportError(e) || /upload (paused|cancelled)/i.test(String(e?.message || ''))) throw e;
       sessionId = null; // expired/unknown/410-reset session — start fresh
     }
   }
@@ -209,14 +322,14 @@ export const uploadFileInChunks = async ({
       8 * 1024 * 1024,
       Math.max(DEFAULT_CHUNK_SIZE, Math.ceil(totalBytes / 6)),
     );
-    const initRes = await apiCall('POST', `${SESSION_BASE}/init`, {
+    const initRes = await callWithNetworkRetry(() => apiCall('POST', `${SESSION_BASE}/init`, {
       fileName: name || `file_${Date.now()}`,
       fileSize: totalBytes,
       mimeType: mimeType || 'application/octet-stream',
       chunkSize: proposedChunkSize,
       ...(sourceHash ? { sourceHash } : {}),
       ...(chatId ? { chatId } : {}),
-    }, { silent: true, retryOnNetwork: true });
+    }, { silent: true, retryOnNetwork: true }));
 
     const initData = initRes?.data || initRes || {};
     if (initData?.deduplicated && initData?.completed && initData?.media) {
@@ -229,7 +342,10 @@ export const uploadFileInChunks = async ({
     chunkSize = alignChunkSize(initData?.chunkSize);
     offset = Number(initData?.receivedBytes || 0);
   } else {
-    chunkSize = alignChunkSize(session?.chunkSize);
+    // Resumed session: the server's own part size first (the queue row of
+    // older builds never stored it — resuming with the 5MB default made every
+    // PUT fail 400 "Non-final chunks must be exactly N bytes", forever).
+    chunkSize = alignChunkSize(resumedChunkSize || session?.chunkSize);
   }
 
   reportSession(sessionId, offset);
@@ -312,7 +428,7 @@ export const uploadFileInChunks = async ({
       }
 
       let current;
-      if (prefetch && prefetch.offset === offset) {
+      if (prefetch && prefetch.offset === offset && prefetch.length === Math.min(chunkSize, totalBytes - offset)) {
         current = prefetch;
       } else {
         // Stale prefetch (offset re-synced): let its write finish before
@@ -455,11 +571,47 @@ export const uploadFileInChunks = async ({
         continue;
       }
 
+      if (!failed && status === 400) {
+        // Wrong part size for this session: the server says which one it
+        // wants — adopt it and re-cut this chunk (the stale prefetch is
+        // discarded at the loop top because its offset no longer matches).
+        let errBody = {};
+        try { errBody = result?.body ? JSON.parse(result.body) : {}; } catch {}
+        const wanted = Number(errBody?.data?.chunkSize || 0);
+        if (wanted > 0 && wanted !== chunkSize) {
+          chunkSize = alignChunkSize(wanted);
+          const serverBytes = Number(errBody?.data?.receivedBytes);
+          if (Number.isFinite(serverBytes) && serverBytes >= 0) offset = serverBytes;
+          reportSession(sessionId, offset);
+          continue;
+        }
+      }
+
+      if (failed && !status) {
+        // Transport failure (no HTTP answer). Offline → wait for the network
+        // and retry the same chunk without touching the failure budget.
+        if (await awaitNetworkIfOffline(offset)) {
+          consecutiveFailures = 0;
+          try {
+            const statusRes = await callWithNetworkRetry(() => getSessionStatus(sessionId), offset);
+            const serverBytes = Number(statusRes?.receivedBytes);
+            if (Number.isFinite(serverBytes) && serverBytes >= 0) offset = serverBytes;
+          } catch (e) {
+            if (/upload (paused|cancelled)/i.test(String(e?.message || ''))) throw e;
+            /* keep local offset — a 409 on the next PUT re-syncs */
+          }
+          reportSession(sessionId, offset);
+          continue;
+        }
+      }
+
       if (failed || status < 200 || status >= 300) {
         consecutiveFailures += 1;
         if (consecutiveFailures > MAX_CONSECUTIVE_CHUNK_FAILURES) {
           throw new Error(`chunked upload failed at offset ${offset}${status ? ` (HTTP ${status})` : ''}`);
         }
+        // Heartbeat first: the backoff is not a dead transfer.
+        reportProgress(offset);
         await wait(chunkRetryDelay(consecutiveFailures));
         // Re-sync with the server — it may have received part of the chunk.
         try {

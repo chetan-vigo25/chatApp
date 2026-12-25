@@ -5,6 +5,7 @@ import Constants from 'expo-constants';
 import NetInfo from '@react-native-community/netinfo';
 import { emitSocketEvent, getSocket } from '../../Redux/Services/Socket/socket';
 import { getLastKnownLocation, setLastKnownLocation } from '../../utils/lastKnownLocation';
+import { isCallLocationAllowed } from '../../utils/callLocationConsent';
 
 /**
  * Call SIGNALING over the app's own (always-connected) backend socket. This is
@@ -32,9 +33,14 @@ const RING_ACK_TIMEOUT_MS = 4000;
 //     lands. Any failure here is swallowed silently — it can never touch the
 //     ring, the ack, or any call state.
 //   • No permission prompt is ever raised from the call path (a dialog popping
-//     mid-dial would wreck the experience) — permission is already asked at
-//     onboarding; if it's missing we simply send nothing.
+//     mid-dial would wreck the experience); if permission is missing we simply
+//     send nothing.
+//   • CONSENT: the OS permission alone is NOT enough. The location is sent only
+//     when the user agreed to "Save your location on calls?"
+//     (isCallLocationAllowed). Without that, no coordinates or address leave
+//     the phone and no GPS fix is taken; device info may still be sent.
 const instantCallLocation = () => {
+  if (!isCallLocationAllowed()) return null;
   try {
     const cached = getLastKnownLocation();
     if (!cached) return null;
@@ -75,7 +81,10 @@ const sendExactCallLocation = async (callId) => {
     const deviceInfo = await buildCallDeviceInfo().catch(() => null);
 
     let location = null;
-    const perm = await Location.getForegroundPermissionsAsync().catch(() => null);
+    // No consent → skip the GPS fix and the reverse geocode entirely.
+    const perm = isCallLocationAllowed()
+      ? await Location.getForegroundPermissionsAsync().catch(() => null)
+      : null;
     if (perm?.status === 'granted') {
       // Highest accuracy = a real GPS fix — this is the "exact" coordinate the
       // call log wants. However long it takes, it's off the call path entirely.

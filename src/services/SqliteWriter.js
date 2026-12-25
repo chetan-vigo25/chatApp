@@ -42,7 +42,7 @@ const OPS = {
   updateMessageViewOnce: ({ messageId, patch }) =>
                            ChatDatabase.updateMessageViewOnce(messageId, patch),
   markMessageDeleted:   ({ messageId, placeholderText, deletedBy }) =>
-                           ChatDatabase.markMessageDeleted(messageId, placeholderText, deletedBy),
+                           ChatDatabase.markMessageDeleted(messageId, deletedBy, placeholderText),
   deleteMessageForMe:   ({ messageId, userId }) =>
                            ChatDatabase.deleteMessageForMe(messageId, userId),
   clearChat:            ({ chatId, clearedAt }) =>

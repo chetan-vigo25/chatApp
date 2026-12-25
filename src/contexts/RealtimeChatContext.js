@@ -36,6 +36,7 @@ import { normalizeMentions } from '../utils/mentions';
 import { extractReplyFields } from '../utils/replyFields';
 import { pickMediaAvailability } from '../utils/mediaRef';
 import { applyEveryoneDeleteEvent, healDeletedLastMessages } from '../utils/privateDeleteSync';
+import { parseHiddenPayload, applyHiddenToStore, refreshChatPreviewAfterRemoval } from '../utils/hiddenMessageSync';
 import { syncPendingScheduled } from '../utils/scheduledListSync';
 
 const TYPING_TTL = 10000;
@@ -87,10 +88,20 @@ const _setMutationCursor = (chatId, at) => ChatDatabase.setMutationCursor(chatId
 // Returns 'delete' | 'edit' | null so the caller can skip re-dispatching a row
 // into the chat map for deletes (which would resurrect it in the list).
 const _applyMutatedDoc = async (doc, myUserId) => {
-  const mid = doc?._id || doc?.messageId || doc?.id;
+  // UUID messageId first — local rows are keyed by it, not the Mongo _id.
+  const mid = doc?.messageId || doc?._id || doc?.id;
   if (!mid) return null;
   if (doc?.isDeleted === true) {
-    await ChatDatabase.markMessageDeleted(String(mid), doc?.deletedBy || null, doc?.placeholderText || 'This message was deleted');
+    // Same placeholder the live delete writes — the generic text here used to
+    // overwrite "You deleted this message" on every reconnect catch-up.
+    // Already a tombstone locally (the live event got there first): keep it.
+    try {
+      const stored = await ChatDatabase.getMessage(String(mid));
+      if (stored?.isDeleted) return 'delete';
+    } catch (_) { /* fall through to the write */ }
+    const delBy = doc?.deletedBy ? String(doc.deletedBy) : null;
+    const byMe = Boolean(delBy && myUserId && delBy === String(myUserId));
+    await ChatDatabase.markMessageDeleted(String(mid), delBy, byMe ? 'You deleted this message' : (doc?.placeholderText || 'This message was deleted'));
     return 'delete';
   }
   const deletedForArr = doc?.deletedFor;
@@ -99,7 +110,7 @@ const _applyMutatedDoc = async (doc, myUserId) => {
     : false;
   if (isForMe) {
     await ChatDatabase.deleteMessageForMe(String(mid));
-    return 'delete';
+    return 'hide';
   }
   if (doc?.isEdited === true && (doc?.text || doc?.content)) {
     await ChatDatabase.updateMessageEdit(String(mid), doc.text || doc.content, doc?.editedAt || doc?.updatedAt || new Date().toISOString(), { editVersion: doc?.editVersion });
@@ -748,10 +759,12 @@ const buildLastMessageFromItem = (existingChat, item, fallbackTimestamp) => {
   return {
     ...(inherit || {}),
     seq: item?.lastMessage?.seq ?? item?.lastMessageSeq ?? baseLastMessage?.seq ?? null,
-    serverMessageId: item?.lastMessage?.serverMessageId || item?.lastMessage?.messageId || item?.messageId || baseLastMessage?.serverMessageId || null,
-    messageId: item?.lastMessage?.messageId || item?.messageId || baseLastMessage?.messageId || null,
-    tempId: item?.lastMessage?.tempId || item?.tempId || baseLastMessage?.tempId || null,
-    id: item?.lastMessage?.id || item?.messageId || item?.id || baseLastMessage?.id || null,
+    // Ids fall back to the stored row ONLY for the same message (`inherit`):
+    // a new message keeping the old id made deletes of the old one hit it.
+    serverMessageId: item?.lastMessage?.serverMessageId || item?.lastMessage?.messageId || item?.messageId || inherit?.serverMessageId || null,
+    messageId: item?.lastMessage?.messageId || item?.messageId || inherit?.messageId || null,
+    tempId: item?.lastMessage?.tempId || item?.tempId || inherit?.tempId || null,
+    id: item?.lastMessage?.id || item?.lastMessage?.messageId || item?.messageId || item?.id || inherit?.id || null,
     text: messageText,
     isEdited: keepLocalEdit ? true : (item?.lastMessage?.isEdited || item?.isEdited || inherit?.isEdited || false),
     editedAt: keepLocalEdit ? baseLastMessage.editedAt : (item?.lastMessage?.editedAt || item?.editedAt || inherit?.editedAt || null),
@@ -1896,14 +1909,20 @@ const reducer = (state, action) => {
       const lastMsg = existing?.lastMessage;
       const lastMsgId = getMessageIdentifier(lastMsg);
 
-      // Only update if the deleted message is the last message in the chat list
-      if (lastMsg && delMsgId && lastMsgId === delMsgId) {
+      // Only update if the deleted message is the last message in the chat list.
+      // Alias-aware: the row may hold the temp/client id of the same message.
+      const isLast = lastMsg && delMsgId && (
+        lastMsgId === delMsgId || collectMessageIds(lastMsg).has(delMsgId)
+      );
+      if (isLast) {
         chatMap[delChatId] = {
           ...existing,
           lastMessage: {
             ...lastMsg,
             text: placeholderText || 'This message was deleted',
+            placeholderText: placeholderText || 'This message was deleted',
             isDeleted: true,
+            deletedFor: 'everyone',
           },
         };
         return { ...state, chatMap };
@@ -1999,9 +2018,21 @@ const reducer = (state, action) => {
             messageType: item?.lastMessageType || existingLm?.messageType || 'text',
           };
         } else if (incomingLm && typeof incomingLm === 'object') {
-          // Object form: still merge with existing so missing fields don't drop
+          // Object form: still merge with existing so missing fields don't drop.
+          // But never carry the PREVIOUS message's ids onto a different one:
+          // the server ships only `messageId`, so the old serverMessageId/id
+          // survived the spread and (read first everywhere) made the row point
+          // at the old message — deleting that old message then painted the
+          // NEW one "You deleted this message", and SQLite stored the old id.
+          const exObj = existingLm && typeof existingLm === 'object' ? existingLm : {};
+          const inIdSet = collectMessageIds(incomingLm);
+          const differentMsg = inIdSet.size > 0 && !sharesMessageId(inIdSet, collectMessageIds(exObj));
+          // Different message: nothing of the old one carries over (ids,
+          // delete/edit flags, placeholder, status). Missing text still falls
+          // back inside buildLastMessageFromItem.
+          const base = differentMsg ? {} : exObj;
           item.lastMessage = {
-            ...(existingLm && typeof existingLm === 'object' ? existingLm : {}),
+            ...base,
             ...incomingLm,
           };
         }
@@ -2251,14 +2282,55 @@ const reducer = (state, action) => {
           }
 
           case 'message_deleted': {
+            // The server re-sends the chat's CURRENT last message here. When it
+            // isn't deleted, the delete hit another message: a "delete for me"
+            // (message:hidden) of the last message → the previous one is now
+            // last, or a delete of an older message → the preview is unchanged.
+            // Painting "Message deleted" then was wrong in both cases.
+            const srvLm = item?.lastMessage && typeof item.lastMessage === 'object' ? item.lastMessage : null;
+            if (srvLm && srvLm.isDeleted === false && srvLm.deletedFor !== 'everyone'
+              && (srvLm.messageId || srvLm.serverMessageId || srvLm.id)) {
+              const lastMessage = buildLastMessageFromItem(existing, item, timestamp);
+              nextMap[chatId] = {
+                ...mergedBase,
+                lastMessage,
+                lastMessageStatus: lastMessage.status || null,
+                lastMessageType: lastMessage.type,
+                lastMessageSender: lastMessage.senderId,
+                lastMessageAt: item?.lastMessageAt || existing?.lastMessageAt || timestamp,
+                unreadCount: Number(unreadByChat[chatId] || existing?.unreadCount || 0),
+                lastMessageEdited: Boolean(lastMessage.isEdited),
+              };
+              break;
+            }
+            // The last message itself was deleted for everyone. Use the SAME
+            // placeholder SQLite stores (markMessageDeleted /
+            // markChatLastMessageDeleted), so the row reads the same before and
+            // after a restart: "You deleted this message" for the deleter,
+            // "This message was deleted" for everyone else. A placeholder the
+            // group/1:1 delete event already wrote for this message is kept.
+            const exLm = existing?.lastMessage || {};
+            const delSenderId = normalizeId(item?.lastMessageSender || srvLm?.senderId || exLm?.senderId || existing?.lastMessageSender);
+            const me = normalizeId(state.currentUserId);
+            const sameAsExisting = srvLm
+              ? sharesMessageId(collectMessageIds(srvLm), collectMessageIds(exLm))
+              : true;
+            const keptPlaceholder = sameAsExisting && exLm?.isDeleted && exLm?.placeholderText
+              ? exLm.placeholderText
+              : null;
+            const placeholder = keptPlaceholder
+              || (me && delSenderId && delSenderId === me ? 'You deleted this message' : 'This message was deleted');
             const lastMessage = {
-              ...(existing?.lastMessage || {}),
-              text: 'Message deleted',
+              ...(sameAsExisting ? exLm : {}),
+              ...(srvLm?.messageId ? { messageId: srvLm.messageId, serverMessageId: srvLm.messageId } : {}),
+              text: placeholder,
+              placeholderText: placeholder,
               type: 'text',
-              senderId: item?.lastMessageSender || existing?.lastMessage?.senderId || existing?.lastMessageSender || null,
-              createdAt: item?.lastMessageAt || existing?.lastMessageAt || timestamp,
-              status: existing?.lastMessage?.status || null,
+              senderId: delSenderId || null,
+              createdAt: item?.lastMessageAt || exLm?.createdAt || existing?.lastMessageAt || timestamp,
+              status: sameAsExisting ? (exLm?.status || null) : null,
               isDeleted: true,
+              deletedFor: 'everyone',
             };
 
             nextMap[chatId] = {
@@ -2626,6 +2698,10 @@ const reducer = (state, action) => {
           ? existingGrpLastMsg
           : {
           ...(existing.lastMessage || {}),
+          // A NEW group message must not keep the previous one's id/tempId or
+          // its delete/edit flags (same rule as INCOMING_MESSAGE): the stale
+          // `id` made a later delete of the OLD message mark this one deleted.
+          ...((incomingGrpMsgId && String(incomingGrpMsgId) !== String(existingGrpMsgId || '')) ? { ...FRESH_LAST_MESSAGE_FLAGS, id: messageId, tempId: null, _id: undefined, clientMessageId: undefined } : {}),
           text: text || '',
           type: messageType || 'text',
           senderId,
@@ -4636,6 +4712,22 @@ export function RealtimeChatProvider({ children }) {
             for (const doc of mutated) {
               let kind = null;
               try { kind = await _applyMutatedDoc(doc, myId); } catch { mutErr = true; }
+              // The list row isn't touched by the SQLite writes above: re-point
+              // it when the hidden/deleted message was the chat's last one.
+              const mutMid = normalizeId(doc?.messageId || doc?._id || doc?.id);
+              if (kind === 'hide' && mutMid) {
+                refreshChatPreviewAfterRemoval({
+                  chatId: entry.chatId,
+                  removedIds: [mutMid],
+                  getListLastMessage: (cid) => stateRef.current?.chatMap?.[cid]?.lastMessage || null,
+                  dispatchPreview: (p) => dispatch({ type: 'LOCAL_LAST_MESSAGE_OVERRIDE', payload: p }),
+                }).catch(() => {});
+              } else if (kind === 'delete' && mutMid) {
+                const delBy = normalizeId(doc?.deletedBy);
+                const ph = delBy && myId && delBy === normalizeId(myId) ? 'You deleted this message' : 'This message was deleted';
+                dispatch({ type: 'UPDATE_LAST_MESSAGE_DELETED', payload: { chatId: entry.chatId, messageId: mutMid, placeholderText: ph } });
+                ChatDatabase.markChatLastMessageDeleted(entry.chatId, mutMid, ph).catch(() => {});
+              }
               // Only re-dispatch edits into the chat map; deletes must not
               // resurrect a removed row in the list.
               if (kind === 'edit') {
@@ -5332,7 +5424,31 @@ export function RealtimeChatProvider({ children }) {
       if (!messageId || !chatId) return;
 
       const isEveryoneDel = Boolean(source?.deleteForEveryone);
-      if (!isEveryoneDel) return;
+      if (!isEveryoneDel) {
+        // Group "delete for me": the server sends no message:hidden for groups,
+        // only this event (deleteForEveryone:false) and only to the deleter's
+        // own devices. Done on ANOTHER device of ours while this group is
+        // closed, nothing removed it from SQLite. Same app-wide path as 1:1
+        // message:hidden (utils/hiddenMessageSync). Someone else's
+        // delete-for-me never changes our copy.
+        const forMeBy = normalizeId(source?.deletedBy || source?.userId);
+        const myId = normalizeId(stateRef.current?.currentUserId);
+        if (forMeBy && myId && forMeBy === myId) {
+          applyHiddenToStore({ messageId, chatId, deletedBy: forMeBy }, {
+            currentUserId: myId,
+            listLastMessageFor: (cid) => {
+              const map = stateRef.current?.chatMap || {};
+              const entry = map[cid] || Object.values(map).find((c) => (
+                String(c?.chatId || '') === cid || String(c?._id || '') === cid
+                || String(c?.groupId || c?.group?._id || '') === cid
+              ));
+              return entry?.lastMessage || null;
+            },
+            dispatchPreview: (p) => dispatch({ type: 'LOCAL_LAST_MESSAGE_OVERRIDE', payload: p }),
+          }).catch(() => {});
+        }
+        return;
+      }
 
       // P-A-05: the deleted message must leave the tray too.
       try { require('../firebase/fcmService').dismissDeletedMessageNotification(chatId, messageId); } catch (_) { /* */ }
@@ -5371,6 +5487,29 @@ export function RealtimeChatProvider({ children }) {
     socket.on('message:delete', onPrivateDeleteForStore);
     socket.on('message:delete:everyone', onPrivateDeleteForStore);
     socket.on('message:deleted', onPrivateDeleteForStore);
+
+    // ─── "DELETE FOR ME" FROM ANOTHER DEVICE (message:hidden, app-wide) ───
+    // Sent to this user's own devices only. Removes the row from SQLite (and
+    // registers it so a later sync can't bring it back) and re-points the
+    // chat-list preview when it was the last message. The open chat removes
+    // its row via its own listener in useChatLogic. See utils/hiddenMessageSync.
+    const onMessageHiddenForStore = (payload) => {
+      const hidden = parseHiddenPayload(payload);
+      if (!hidden) return;
+      applyHiddenToStore(hidden, {
+        currentUserId: stateRef.current?.currentUserId,
+        listLastMessageFor: (cid) => {
+          const map = stateRef.current?.chatMap || {};
+          const entry = map[cid] || Object.values(map).find((c) => (
+            String(c?.chatId || '') === cid || String(c?._id || '') === cid
+            || String(c?.groupId || c?.group?._id || '') === cid
+          ));
+          return entry?.lastMessage || null;
+        },
+        dispatchPreview: (p) => dispatch({ type: 'LOCAL_LAST_MESSAGE_OVERRIDE', payload: p }),
+      }).catch(() => {});
+    };
+    socket.on('message:hidden', onMessageHiddenForStore);
 
     // ─── GROUP SOCKET LISTENERS ───
 
@@ -6112,6 +6251,7 @@ export function RealtimeChatProvider({ children }) {
       () => socket.off('message:delete', onPrivateDeleteForStore),
       () => socket.off('message:delete:everyone', onPrivateDeleteForStore),
       () => socket.off('message:deleted', onPrivateDeleteForStore),
+      () => socket.off('message:hidden', onMessageHiddenForStore),
       () => socket.off('group:joined', onGroupJoined),
       () => socket.off('group:left', onGroupLeft),
       () => socket.off('group:member:joined', onGroupMemberJoined),
@@ -6432,10 +6572,24 @@ export function RealtimeChatProvider({ children }) {
         const apiHasMsg = Boolean(
           apiLastMsg && (apiLastMsg.text || apiMsgId || apiLastMsg.createdAt)
         ) || Boolean(tempMap[chatId]?.lastMessageAt);
+        // Both deleted, same message: the server summary's text is a generic
+        // "This message was deleted" — the stored placeholder knows whether WE
+        // deleted it ("You deleted this message"), so it wins.
+        // A tombstone written by a server row (not the live event) has no
+        // placeholder: derive it — only the sender can delete for everyone.
+        const myIdForPh = normalizeId(stateRef.current?.currentUserId);
+        const localPlaceholder = localIsDeleted
+          ? (latestMsg.placeholderText
+            || (myIdForPh && normalizeId(latestMsg.senderId) === myIdForPh ? 'You deleted this message' : 'This message was deleted'))
+          : null;
+        const sameDeletedMsg = localIsDeleted && apiIsDeleted && apiMsgId && localMsgId
+          && String(apiMsgId) === String(localMsgId)
+          && apiLastMsg?.text !== localPlaceholder;
         const shouldOverride =
           !apiHasMsg ||
           (localIsEdited && !apiIsEdited) ||
           (localIsDeleted && !apiIsDeleted) ||
+          sameDeletedMsg ||
           // Also override if SQLite has a newer message than the API
           (latestMsg.timestamp && apiLastMsg?.createdAt &&
             latestMsg.timestamp > new Date(apiLastMsg.createdAt).getTime());
@@ -6446,7 +6600,7 @@ export function RealtimeChatProvider({ children }) {
             payload: {
               chatId,
               lastMessage: {
-                text: latestMsg.isDeleted ? (latestMsg.placeholderText || 'This message was deleted') : (latestMsg.text || ''),
+                text: latestMsg.isDeleted ? (localPlaceholder || 'This message was deleted') : (latestMsg.text || ''),
                 type: latestMsg.type || 'text',
                 senderId: latestMsg.senderId || null,
                 status: latestMsg.status || null,
@@ -6457,7 +6611,7 @@ export function RealtimeChatProvider({ children }) {
                 editedAt: latestMsg.editedAt || null,
                 isDeleted: localIsDeleted,
                 deletedFor: latestMsg.deletedFor || null,
-                placeholderText: latestMsg.placeholderText || null,
+                placeholderText: localPlaceholder || latestMsg.placeholderText || null,
               },
               lastMessageAt: latestMsg.createdAt || new Date(latestMsg.timestamp || Date.now()).toISOString(),
               lastMessageType: latestMsg.type || 'text',

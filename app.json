@@ -40,7 +40,7 @@
         "NSPhotoLibraryUsageDescription": "TalksTry needs access to your photo library so you can select and share photos and videos in your chats and status updates.",
         "NSPhotoLibraryAddUsageDescription": "TalksTry needs permission to save photos and videos you receive in chats to your photo library.",
         "NSContactsUsageDescription": "TalksTry uses your contacts only to help you find friends who already use the app. Phone numbers are securely hashed before being checked. You can use TalksTry without granting this permission.",
-        "NSLocationWhenInUseUsageDescription": "TalksTry uses your location while you are using the app to support location sharing when you choose it and to help protect users by detecting fraud, spam, fake accounts, abuse, and other misuse during login, media sharing, and voice or video calls. Your location is not collected in the background.",
+        "NSLocationWhenInUseUsageDescription": "TalksTry uses your location when you share it in a chat and, only if you allow it, when you make or answer a call, for safety checks.",
         "UIBackgroundModes": [
           "remote-notification",
           "audio",

@@ -12,6 +12,7 @@ import {
   TextInput,
   ScrollView,
   Platform,
+  ToastAndroid,
   ActivityIndicator,
   RefreshControl,
   Modal,
@@ -128,6 +129,12 @@ const { width: SCREEN_WIDTH } = Dimensions.get('window');
 // MAX_MEDIA_BUBBLE_WIDTH / bubble width cap are derived from the CURRENT window
 // inside the component (useWindowDimensions) so rotation, split-screen and
 // tablets are handled; only the constants below are static.
+// How long the open-at-message scroll waits for the target row to render.
+const FOCUS_RENDER_WAIT_MS = 4000;
+// Walk to a row that isn't rendered yet: one try per step (each failed try
+// jumps to a better estimate), at most this many steps.
+const SCROLL_WALK_STEP_MS = 250;
+const SCROLL_WALK_MAX_STEPS = 30;
 const BUBBLE_MAX_PX = 560; // tablet cap for a message bubble
 const MEDIA_BUBBLE_MAX_PX = 480;
 
@@ -2497,6 +2504,7 @@ export default function ChatScreen({ navigation, route }) {
     hasMoreMessages,
     onRefresh,
     loadMoreMessages,
+    jumpToMessage,
     currentUserId,
     isChatMuted,
     muteUntil,
@@ -4690,6 +4698,119 @@ export default function ChatScreen({ navigation, route }) {
   // ReplyBubble carries its OWN replyToMessageId — the user can keep
   // tapping back through the chain. When the parent is older than the
   // currently-loaded `messages` window, this paginates older messages in.
+  // ── Open the chat AT a message ──────────────────────────────────────────
+  // jumpToMessage (useChatLogic) loads the target into the list; the row then
+  // renders on a later `messages` update, so the scroll + highlight waits here
+  // until the target shows up (or gives up with "Message not found").
+  const pendingFocusRef = useRef(null); // { id, deadline }
+  // Set by onScrollToIndexFailed; the walk below reads it to know whether its
+  // last attempt reached the row.
+  const scrollFailRef = useRef({ index: -1, at: 0 });
+  const scrollWalkTimerRef = useRef(null);
+  // True while walking to a far row: the list renders bigger batches so the
+  // walk takes ~1-2 s instead of ~10 s (10 rows / 50 ms is the normal pace).
+  const [scrollWalkBoost, setScrollWalkBoost] = useState(false);
+  // Scroll to a row that may be hundreds of unmeasured rows away: retry every
+  // SCROLL_WALK_STEP_MS (each failed try jumps to a better estimate and renders
+  // rows there) until a try succeeds, then one settle pass. The row is looked
+  // up by id on EVERY try: the list can change while walking (a refresh adds
+  // or drops rows), and a stale index scrolls to the wrong message.
+  const scrollToRowReliably = useCallback((rowId, onDone) => {
+    if (scrollWalkTimerRef.current) clearTimeout(scrollWalkTimerRef.current);
+    const indexOf = () => (messagesRef.current || []).findIndex((m) => (
+      sameId(m.serverMessageId, rowId) || sameId(m.id, rowId) || sameId(m.tempId, rowId) ||
+      sameId(m.clientMessageId, rowId) || sameId(m.messageId, rowId)
+    ));
+    let step = 0;
+    const attempt = () => {
+      const index = indexOf();
+      if (index < 0) { scrollWalkTimerRef.current = null; setScrollWalkBoost(false); return; }
+      const before = scrollFailRef.current.at;
+      try { flatListRef.current?.scrollToIndex({ index, animated: false, viewPosition: 0.5 }); } catch {}
+      step += 1;
+      scrollWalkTimerRef.current = setTimeout(() => {
+        const failed = scrollFailRef.current.index === index && scrollFailRef.current.at !== before;
+        if (failed && step < SCROLL_WALK_MAX_STEPS) { setScrollWalkBoost(true); attempt(); return; }
+        // Reached (or gave up): one settle pass for rows that grew on the way.
+        const finalIndex = indexOf();
+        if (finalIndex >= 0) {
+          try { flatListRef.current?.scrollToIndex({ index: finalIndex, animated: false, viewPosition: 0.5 }); } catch {}
+        }
+        scrollWalkTimerRef.current = null;
+        setScrollWalkBoost(false);
+        if (onDone) onDone();
+      }, SCROLL_WALK_STEP_MS);
+    };
+    attempt();
+  }, [flatListRef]);
+  useEffect(() => () => { if (scrollWalkTimerRef.current) clearTimeout(scrollWalkTimerRef.current); }, []);
+  const [pendingFocusTick, setPendingFocusTick] = useState(0);
+  const startPendingFocus = useCallback((id) => {
+    pendingFocusRef.current = { id: String(id), deadline: Date.now() + FOCUS_RENDER_WAIT_MS };
+    setPendingFocusTick((t) => t + 1);
+  }, []);
+  const showFocusNotFound = useCallback(() => {
+    const msg = 'Message not found';
+    if (Platform.OS === 'android') ToastAndroid.show(msg, ToastAndroid.SHORT);
+    else Alert.alert('', msg);
+  }, []);
+  useEffect(() => {
+    const pending = pendingFocusRef.current;
+    if (!pending) return undefined;
+    const idx = messages.findIndex((m) => (
+      sameId(m.serverMessageId, pending.id) || sameId(m.id, pending.id) ||
+      sameId(m.tempId, pending.id) || sameId(m.clientMessageId, pending.id) ||
+      sameId(m.messageId, pending.id)
+    ));
+    if (idx === -1) {
+      const left = pending.deadline - Date.now();
+      if (left <= 0) {
+        pendingFocusRef.current = null;
+        showFocusNotFound();
+        return undefined;
+      }
+      // Re-check once the deadline passes even if `messages` stops changing.
+      const t = setTimeout(() => setPendingFocusTick((n) => n + 1), Math.min(left, 500));
+      return () => clearTimeout(t);
+    }
+    pendingFocusRef.current = null;
+    const target = messages[idx];
+    const key = target?.serverMessageId || target?.id || target?.tempId || target?.clientMessageId || target?.messageId;
+    // Non-animated walk: a jump can cross hundreds of unmeasured rows; an
+    // animated scroll took seconds and the highlight expired before it arrived.
+    const highlight = () => {
+      if (!key) return;
+      if (replyHighlightTimer.current) clearTimeout(replyHighlightTimer.current);
+      setReplyHighlightId(key);
+      replyHighlightTimer.current = setTimeout(() => {
+        setReplyHighlightId(null);
+        replyHighlightTimer.current = null;
+      }, 3000);
+    };
+    // Highlight once the walk has arrived, so the user actually sees it.
+    requestAnimationFrame(() => scrollToRowReliably(key || pending.id, highlight));
+    return undefined;
+  }, [messages, pendingFocusTick, showFocusNotFound, scrollToRowReliably]);
+
+  // Route params `focusMessageId` (+ optional `focusSeq`): open the chat at that
+  // message. Runs once per
+  // id, after the chat's first load, then clears the param so coming back to
+  // this screen doesn't jump again.
+  const focusParamId = route?.params?.focusMessageId ? String(route.params.focusMessageId) : null;
+  const focusParamSeq = Number(route?.params?.focusSeq) > 0 ? Number(route.params.focusSeq) : null;
+  const focusHandledRef = useRef(null);
+  useEffect(() => {
+    if (!focusParamId || !activeChatId || isLoadingInitial || !jumpToMessage) return;
+    if (focusHandledRef.current === focusParamId) return;
+    focusHandledRef.current = focusParamId;
+    try { navigation.setParams({ focusMessageId: undefined, focusSeq: undefined }); } catch {}
+    (async () => {
+      const found = await jumpToMessage({ messageId: focusParamId, seq: focusParamSeq });
+      if (found) startPendingFocus(focusParamId);
+      else showFocusNotFound();
+    })();
+  }, [focusParamId, focusParamSeq, activeChatId, isLoadingInitial, jumpToMessage, startPendingFocus, showFocusNotFound, navigation]);
+
   const navigateToReplyParentRef = useRef(null);
   const navigateToReplyParent = useCallback(async (originalMsgId, depth = 0) => {
     if (!originalMsgId) return;
@@ -4719,6 +4840,17 @@ export default function ChatScreen({ navigation, route }) {
       return;
     }
 
+    if (idx === -1 && jumpToMessage) {
+      // Still not loaded after paging — the parent is older than the pages we
+      // walked. Load the window around it (SQLite, then server backfill); the
+      // pending-focus effect scrolls + highlights once it renders.
+      const found = await jumpToMessage({ messageId: idStr });
+      if (found) {
+        startPendingFocus(idStr);
+        return;
+      }
+    }
+
     if (idx === -1) {
       // Last-ditch fallback — flash the highlight on whichever id matches
       // when this row eventually renders. Gives the user a visual cue.
@@ -4731,11 +4863,8 @@ export default function ChatScreen({ navigation, route }) {
       return;
     }
 
-    if (flatListRef?.current) {
-      try {
-        flatListRef.current.scrollToIndex({ index: idx, animated: true, viewPosition: 0.5 });
-      } catch {}
-    }
+    // Same walk as open-at-message: reaches rows that aren't rendered yet.
+    scrollToRowReliably(messages[idx]?.serverMessageId || messages[idx]?.id || idStr);
 
     const targetMsg = messages[idx];
     const targetKey =
@@ -4752,7 +4881,7 @@ export default function ChatScreen({ navigation, route }) {
         replyHighlightTimer.current = null;
       }, 3000);
     }
-  }, [messages, hasMoreMessages, loadMoreMessages]);
+  }, [messages, hasMoreMessages, loadMoreMessages, jumpToMessage, startPendingFocus, scrollToRowReliably]);
   // Fresh-closure handle for the pagination recursion above.
   navigateToReplyParentRef.current = navigateToReplyParent;
 
@@ -7258,7 +7387,14 @@ export default function ChatScreen({ navigation, route }) {
     // its text is server-redacted once the code is consumed/expired.
     const isSystemMessage = (msg?.type === 'system' || msg?.messageType === 'system'
       || msg?.type === 'otp_2sv' || msg?.messageType === 'otp_2sv') && !isDeletedMessage;
-    const deletedText = msg?.placeholderText || (isMyMessage ? 'You deleted this message' : 'This message was deleted');
+    // Own message deleted by us: always "You deleted this message". Older
+    // catch-ups stored the generic text on our own tombstones; deletedBy (or,
+    // when absent, sender = us — only the sender may delete for everyone)
+    // tells us who did it.
+    const deletedByMe = isMyMessage && (!msg?.deletedBy || String(msg.deletedBy) === String(currentUserId));
+    const deletedText = deletedByMe
+      ? 'You deleted this message'
+      : (msg?.placeholderText || (isMyMessage ? 'You deleted this message' : 'This message was deleted'));
 
     // WhatsApp-style album: one message bubble carrying N attachments
     const isAlbum = (msg.type === 'album' || msg.messageType === 'album'
@@ -8118,7 +8254,11 @@ export default function ChatScreen({ navigation, route }) {
     // Only WHICH note plays is row input; its ticking position re-renders the
     // bubble alone through VoiceNoteLive.
     const audio = playingAudioId && playingAudioId === msgKey ? 'playing' : '';
-    return `${resolveMediaProgress(msg)}|${resolveUploadProgress(msg)}|${st.status || ''}|${st.progress || 0}|${st.localPath || ''}|${st.error || ''}|${audio}`;
+    // The upload's paused flag too: without it the memoized row never re-rendered
+    // on ⏸ — the ring kept its pause bars (no ▶), so a second tap paused again
+    // instead of resuming.
+    const upPaused = isUploadPausedFor(msg) ? 'P' : '';
+    return `${resolveMediaProgress(msg)}|${resolveUploadProgress(msg)}|${upPaused}|${st.status || ''}|${st.progress || 0}|${st.localPath || ''}|${st.error || ''}|${audio}`;
   };
 
   const renderChatsItem = useCallback(({ item, index }) => {
@@ -8135,7 +8275,7 @@ export default function ChatScreen({ navigation, route }) {
         lineCount={richMessageLineCounts[getMessageKey(item)] || 0}
       />
     );
-  }, [renderChatsItemBody, rowExtra, rowCtx, richMessageLineCounts, downloadProgress, uploadProgress, mediaDownloadStates, playingAudioId]);
+  }, [renderChatsItemBody, rowExtra, rowCtx, richMessageLineCounts, downloadProgress, uploadProgress, pausedUploads, mediaDownloadStates, playingAudioId]);
 
   // Typing indicator
   const renderTypingIndicator = () => {
@@ -9075,23 +9215,33 @@ export default function ChatScreen({ navigation, route }) {
             viewabilityConfig={viewabilityConfig}
 
             removeClippedSubviews={Platform.OS === 'android'}
-            maxToRenderPerBatch={10}
-            updateCellsBatchingPeriod={50}
-            windowSize={11}
+            maxToRenderPerBatch={scrollWalkBoost ? 150 : 10}
+            updateCellsBatchingPeriod={scrollWalkBoost ? 16 : 50}
+            windowSize={scrollWalkBoost ? 31 : 11}
             ListFooterComponent={!isSearching ? renderFooter : null}
             maintainVisibleContentPosition={{
               minIndexForVisible: 0,
               autoscrollToTopThreshold: 5,
             }}
             onScrollToIndexFailed={(info) => {
-              // Scroll to approximate offset, then retry scrollToIndex after layout
-              const offset = info.averageItemLength * info.index;
-              flatListRef.current?.scrollToOffset({ offset, animated: true });
-              setTimeout(() => {
-                try {
-                  flatListRef.current?.scrollToIndex({ index: info.index, animated: true, viewPosition: 0.5 });
-                } catch {}
-              }, 300);
+              // Target row not measured yet: no animation (an animated scroll
+              // across hundreds of rows took seconds and stopped short). The
+              // caller's walk (scrollToRowReliably) retries the target.
+              scrollFailRef.current = { index: info.index, at: Date.now() };
+              // Jump to the estimated offset (renders the rows there); the
+              // estimate improves on every try as more rows get measured.
+              flatListRef.current?.scrollToOffset({
+                offset: info.averageItemLength * info.index, animated: false,
+              });
+              // Callers without a walk (in-chat search next/prev): one retry,
+              // as before.
+              if (!scrollWalkTimerRef.current) {
+                setTimeout(() => {
+                  try {
+                    flatListRef.current?.scrollToIndex({ index: info.index, animated: false, viewPosition: 0.5 });
+                  } catch {}
+                }, 300);
+              }
             }}
           />
           {/* Empty-state overlay — rendered outside the inverted list so it is

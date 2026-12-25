@@ -781,6 +781,16 @@ export const uploadMediaFile = async ({
         }
       }
     }
+    // A transport blip / pause / cancel is retried (or parked) by the caller —
+    // log it as a warning; console.error raises the red dev overlay for what
+    // is not an error the user has to act on.
+    const transient = /network error|network request failed|request timed out|timeout|aborted|canceled|upload (paused|cancelled)|unable to resolve host|connection (was )?lost|chunked upload failed at offset \d+$|upload stalled/i
+      .test(String(message || ''));
+    if (transient) {
+      // Retried/parked by the caller — an info line, no ❌.
+      console.log('[uploadMediaFile] interrupted (will resume):', { message, fileName: file?.name });
+      throw err;
+    }
     console.error('❌ uploadMediaFile failed:', {
       message,
       fileUri: file?.uri,

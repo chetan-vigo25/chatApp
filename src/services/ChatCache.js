@@ -322,9 +322,10 @@ export const mergeMessages = (chatId, dbMessages) => {
       patch.replySenderId = localMsg.replySenderId;
     }
     if (!dbMsg.senderName && localMsg.senderName) patch.senderName = localMsg.senderName;
-    // ALWAYS prefer local reactions (optimistic updates are more fresh than DB)
-    // This prevents flickering where reactions briefly disappear
-    if (localMsg.reactions && typeof localMsg.reactions === 'object' && Object.keys(localMsg.reactions).length > 0) {
+    // Prefer local reactions when the DB row has none stored (NULL) — optimistic
+    // updates are fresher and this prevents flicker. A stored '{}' (read back as
+    // {}) is the server saying "no reactions" and wins (reaction sync rule).
+    if (dbMsg.reactions == null && localMsg.reactions && typeof localMsg.reactions === 'object' && Object.keys(localMsg.reactions).length > 0) {
       patch.reactions = localMsg.reactions;
     }
 

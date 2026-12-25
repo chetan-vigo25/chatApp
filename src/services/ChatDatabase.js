@@ -960,6 +960,10 @@ const rowToMsg = (row) => {
     seq: row.seq != null ? Number(row.seq) : null,
     serverMessageId: row.server_message_id,
     tempId: row.temp_id,
+    // The send's idempotency key (= the optimistic temp id). Lets the in-memory
+    // dedup and the upload-queue flush recognise a confirmed row as the SAME
+    // send as a stale temp/`msg_` copy (the server row has no temp_id).
+    clientMessageId: row.client_message_id || null,
     chatId: row.chat_id,
     groupId: row.group_id,
     senderId: row.sender_id,
@@ -1084,8 +1088,10 @@ const cleanBeforeUpsert = async (db, msg) => {
   const tempId = msg.tempId;
   const serverId = msg.serverMessageId;
 
-  // Rescue reactions from any row that's about to be deleted so the incoming msg preserves them
-  if (!msg.reactions || (typeof msg.reactions === 'object' && Object.keys(msg.reactions).length === 0)) {
+  // Rescue reactions from any row that's about to be deleted so the incoming msg preserves them.
+  // Only when the incoming msg carries NO reactions field: an explicit {} means the server
+  // said "no reactions" and must win (reaction sync rule).
+  if (msg.reactions == null) {
     try {
       const lookupIds = [tempId, serverId, id].filter(Boolean);
       for (const lid of lookupIds) {
@@ -1158,8 +1164,8 @@ const cleanBeforeUpsert = async (db, msg) => {
         return 'alternate';
       }
       if (!msg.localUri && twin.local_uri) msg.localUri = twin.local_uri;
-      const hasReactions = msg.reactions && typeof msg.reactions === 'object' && Object.keys(msg.reactions).length > 0;
-      if (!hasReactions && twin.reactions) {
+      // Take the twin's reactions only when the incoming msg has no reactions field.
+      if (msg.reactions == null && twin.reactions) {
         const r = parseJSON(twin.reactions);
         if (r && typeof r === 'object' && Object.keys(r).length > 0) msg.reactions = r;
       }
@@ -1659,6 +1665,25 @@ const _runInsert = async (db, msg, _retried = false) => {
     }
   }
 
+  // A MEDIA temp row whose send is already confirmed — a server row names this
+  // exact temp id as its client_message_id / temp_id — is a stale copy (the
+  // in-memory list wrote it back after the ack swapped it out). Writing it
+  // re-created a "Failed • Tap to retry" ghost next to the delivered bubble
+  // after a network-drop retry. Exact key only, never content: a sibling
+  // upload still in flight has no confirmed row carrying its temp id.
+  if (id.startsWith('temp_') && _insIsMedia && !msg.serverMessageId && msg.chatId) {
+    try {
+      const confirmed = await db.getFirstAsync(
+        `SELECT id FROM messages WHERE chat_id = $cid AND id NOT LIKE 'temp_%' AND (client_message_id = $tid OR temp_id = $tid) LIMIT 1`,
+        { $cid: msg.chatId, $tid: id }
+      );
+      if (confirmed) {
+        await db.runAsync(`DELETE FROM messages WHERE id = $tid`, { $tid: id });
+        return;
+      }
+    } catch { /* fall through to the normal write */ }
+  }
+
   // Read existing payload to carry forward fields a later partial upsert might
   // otherwise drop: the _reply* quote data AND the status-reply snapshot
   // (statusRef/statusPreview). Without the latter, a status-update/tick upsert
@@ -1848,7 +1873,12 @@ const _runInsert = async (db, msg, _retried = false) => {
     $preview_url: msg.previewUrl || null,
     $local_uri: msg.localUri || null,
     $media_id: msg.mediaId || null,
-    $reactions: (msg.reactions && typeof msg.reactions === 'object' && Object.keys(msg.reactions).length > 0) ? JSON.stringify(msg.reactions) : null,
+    // Reaction sync rule: non-empty → stored; explicit empty {} → '{}' so the
+    // COALESCE in the upsert below CLEARS a stale local copy; missing → NULL so
+    // COALESCE keeps what the row already has.
+    $reactions: (msg.reactions && typeof msg.reactions === 'object')
+      ? (Object.keys(msg.reactions).length > 0 ? JSON.stringify(msg.reactions) : '{}')
+      : null,
     $delivered_to: msg.deliveredTo ? JSON.stringify(msg.deliveredTo) : null,
     $read_by: msg.readBy ? JSON.stringify(msg.readBy) : null,
     $payload: JSON.stringify(payloadObj),
@@ -2100,9 +2130,9 @@ const _preserveLocalState = async (db, msg) => {
     }
   }
 
-  // Preserve reactions — don't let server sync overwrite local reactions with empty/null
-  const incomingHasReactions = msg.reactions && typeof msg.reactions === 'object' && Object.keys(msg.reactions).length > 0;
-  if (existing.reactions && !incomingHasReactions) {
+  // Preserve reactions only when the incoming msg has NO reactions field (undefined/null).
+  // An explicit empty {} is the server saying "no reactions" → let it clear the row.
+  if (existing.reactions && msg.reactions == null) {
     try {
       const r = JSON.parse(existing.reactions);
       if (r && Object.keys(r).length > 0) {
@@ -2313,6 +2343,21 @@ const messageExists = async (messageId) => {
   const db = await getDB();
   const r = await db.getFirstAsync(`SELECT 1 FROM messages WHERE id = $id OR server_message_id = $id OR temp_id = $id LIMIT 1`, { $id: messageId });
   return Boolean(r);
+};
+
+// Has this send (its temp id = client_message_id) already been confirmed by the
+// server? Used by the media upload-queue flush so a stale queue row never
+// re-uploads a delivered file.
+const hasConfirmedSend = async (chatId, tempId) => {
+  if (!tempId) return false;
+  const db = await getDB();
+  if (!db) return false;
+  const row = await db.getFirstAsync(
+    `SELECT id FROM messages WHERE id NOT LIKE 'temp_%' AND id NOT LIKE 'msg_%'
+       AND (client_message_id = $t OR temp_id = $t) ${chatId ? 'AND chat_id = $c' : ''} LIMIT 1`,
+    chatId ? { $t: String(tempId), $c: String(chatId) } : { $t: String(tempId) }
+  );
+  return Boolean(row);
 };
 
 const acknowledgeMessage = async (tempId, serverMessageId, seq = null) => {
@@ -2528,7 +2573,10 @@ const _flushStatusBuffer = async () => {
         // T-A-12: a retry ('sending') may lift a row out of 'failed' so a stale
         // red icon does not survive a re-read. Receipts (rank >= sent) never
         // touch 'failed' here.
-        if (status === 'sending' || status === 'queued') lower.push('failed');
+        // Same for an upload the user cancelled and then retried: without this
+        // the retry ran while SQLite kept 'cancelled', and the next re-read put
+        // the Cancelled/Retry face back over a live upload.
+        if (status === 'sending' || status === 'queued') lower.push('failed', 'cancelled');
         if (!lower.length) continue;
         const CHUNK = 200; // keep bound SQLite variable count sane
         for (let i = 0; i < ids.length; i += CHUNK) {
@@ -2566,7 +2614,9 @@ const updateMessageStatus = async (messageId, newStatus) => {
     // T-A-12: 'failed' must never downgrade a row the server already accepted
     // (sent/delivered/seen, or carrying a server id): a late send-failure from
     // a duplicate path was flipping delivered rows red.
-    const guardFailed = newStatus === 'failed';
+    // An upload cancel gets the same guard: it must never mark a row the
+    // server already accepted (late tap racing the ack).
+    const guardFailed = newStatus === 'failed' || newStatus === 'cancelled';
     if (guardFailed) {
       // a buffered retry/send write must not resurrect the row after this
       const buffered = _statusBuffer.get(String(messageId));
@@ -4053,6 +4103,57 @@ const markChatLastMessageDeleted = async (chatId, messageId, placeholderText) =>
   });
 };
 
+// The chats row's stored last-message id (null when the row or id is missing).
+const getChatLastMessageId = async (chatId) => {
+  if (!chatId) return null;
+  try {
+    const db = await getDB();
+    const row = await db.getFirstAsync(`SELECT last_message_id FROM chats WHERE chat_id = $cid LIMIT 1`, { $cid: chatId });
+    return row?.last_message_id ? String(row.last_message_id) : null;
+  } catch { return null; }
+};
+
+// Re-point an EXISTING chats row's preview at `msg` (or clear it when null)
+// after its last message was removed (delete-for-me / message:hidden). Leaves
+// last_message_at alone so the chat keeps its place in the list, and never
+// seeds a row (updateChatLastMessage would INSERT a blank one).
+// `onlyIfLastIdIn`: write only while the row still points at one of these ids
+// (atomic guard: a newer server chat:list:update that already moved the
+// preview must not be overwritten by this local recompute).
+const setChatPreviewFromMessage = async (chatId, msg, onlyIfLastIdIn = null) => {
+  if (!chatId) return;
+  const guardIds = Array.isArray(onlyIfLastIdIn) ? onlyIfLastIdIn.map(String).filter(Boolean) : [];
+  const guardSql = guardIds.length
+    ? ` AND last_message_id IN (${guardIds.map((_, i) => `$g${i}`).join(', ')})`
+    : '';
+  const guardParams = Object.fromEntries(guardIds.map((g, i) => [`$g${i}`, g]));
+  await runExclusive(async () => {
+    const db = await getDB();
+    const deleted = Boolean(msg?.isDeleted);
+    await db.runAsync(
+      `UPDATE chats SET
+        last_message_text = $text, last_message_type = $type,
+        last_message_sender_id = $senderId, last_message_status = $status,
+        last_message_id = $id, last_message_is_edited = $edited,
+        last_message_is_deleted = $deleted, last_message_system_event = NULL,
+        updated_at = $now
+      WHERE chat_id = $cid${guardSql}`,
+      {
+        ...guardParams,
+        $cid: chatId,
+        $text: msg ? ((deleted ? msg.placeholderText : msg.text) || '') : '',
+        $type: msg?.type || 'text',
+        $senderId: msg?.senderId || null,
+        $status: msg?.status || null,
+        $id: msg ? (msg.serverMessageId || msg.id || null) : null,
+        $edited: msg?.isEdited ? 1 : 0,
+        $deleted: deleted ? 1 : 0,
+        $now: Date.now(),
+      }
+    );
+  });
+};
+
 const updateChatUnread = async (chatId, count) => {
   if (!chatId) return;
   await runExclusive(async () => {
@@ -4838,6 +4939,7 @@ const loadMessagesWithReplies = loadMessages; // loadMessages now includes reply
 export default {
   setMediaAvailability,
   markSendRefused,
+  hasConfirmedSend,
   getFrequentChatIds,
   applyMediaAttached,
   getDB, upsertMessage, upsertMessages, acknowledgeMessage, updateMessageStatus, clearScheduleData, getPendingScheduledRows,
@@ -4850,7 +4952,7 @@ export default {
   closeDB, closeCleanly, saveMessageSync, saveMessages,
   // Chatlist
   upsertChat, upsertChats, loadChatList, loadArchivedChats, getChatById, getPeerIdentity,
-  updateChatLastMessage, updateChatLastMessageStatusById, applyPeerWatermarkToChatRow, peekEarlyReceipt, markChatLastMessageDeleted, updateChatUnread, incrementChatUnread, getTotalUnread,
+  updateChatLastMessage, updateChatLastMessageStatusById, applyPeerWatermarkToChatRow, peekEarlyReceipt, markChatLastMessageDeleted, getChatLastMessageId, setChatPreviewFromMessage, updateChatUnread, incrementChatUnread, getTotalUnread,
   updateChatLastMessageStatus, updateAllSentMessagesInChatToSeen,
   updateChatPin, updateChatMute, updateChatArchive, updateChatGroupMeta, updatePeerVerified, updatePeerProfile, updateStatusFeedIdentity, deleteChatRow, getChatCount,
   // Sync meta

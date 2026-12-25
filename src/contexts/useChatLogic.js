@@ -23,6 +23,15 @@ import { deriveMutationSeed } from '../utils/catchupChunks';
 import ContactDatabase from '../services/ContactDatabase';
 import { hashPhoneForMatch, onlyDigits } from '../utils/savedContactName';
 import ChatCache from '../services/ChatCache';
+import {
+  reportMediaDownloaded,
+  flushMediaDownloadReports,
+  retryMediaDownloadReport,
+  retryAllMediaDownloadReports,
+  isMediaDownloadReported,
+  hasPendingMediaDownloadReports,
+  registerMediaDownloadReportDropCheck,
+} from '../services/mediaDownloadReport';
 import OutboxWorker from '../services/OutboxWorker';
 import { isInForwardWindow, clearForwardTimestamp } from '../utils/forwardState';
 import { shouldEmitReadAll } from '../utils/readAllThrottle';
@@ -151,7 +160,6 @@ const PRESENCE_POLL_INTERVAL = 45000;
 const PRESENCE_BACKGROUND_AWAY_DELAY = 30000;
 const PRESENCE_IDLE_TIMEOUT = 5 * 60 * 1000;
 const MANUAL_PRESENCE_QUEUE_KEY = "presence_manual_queue";
-const MEDIA_STATUS_QUEUE_KEY = 'media_status_update_queue';
 const DELETED_TOMBSTONES_PREFIX = "chat_deleted_tombstones_";
 const PENDING_EDITS_PREFIX = "chat_pending_edits_";
 const READ_MARK_DELAY = 800;
@@ -165,9 +173,11 @@ const INITIAL_PAGE_SIZE = 40;
 // INITIAL_PAGE_SIZE in a background follow-up refresh (see refreshMessagesFromDB).
 const FIRST_PAINT_PAGE_SIZE = 20;
 const LOCAL_SAVE_DEBOUNCE_MS = 220;
-const MEDIA_STATUS_ACK_TIMEOUT_MS = 9000;
-const MEDIA_STATUS_MAX_RETRIES = 5;
-const MEDIA_STATUS_BASE_RETRY_DELAY_MS = 2000;
+// Open-at-message (jumpToMessage) bounds: server pages to backfill (x SOCKET_FETCH_LIMIT),
+// rows from the target up to now, and older context rows under the target.
+const JUMP_MAX_SERVER_PAGES = 20;
+const JUMP_MAX_WINDOW_ROWS = 2000;
+const JUMP_OLDER_CONTEXT_ROWS = 15;
 const MEDIA_UPLOAD_QUEUE_KEY = 'media_upload_queue';
 const MEDIA_UPLOAD_MAX_RETRIES = 4;
 const MEDIA_UPLOAD_TIMEOUT_MS = 30000;
@@ -183,6 +193,9 @@ const MEDIA_UPLOAD_TIMEOUT_MS = 30000;
 // true across every instance, no matter how often the UI remounts.
 const globalActiveMediaUploads = new Set();
 let globalMediaFlushInFlight = false;
+// A flush asked for while another was running (a retry timer, a reconnect):
+// remembered and re-run when that flush ends, instead of being dropped.
+let globalMediaFlushPending = false;
 // tempId → ms when sendMedia STARTED preparing it. Between painting the
 // optimistic bubble and registering the upload (globalActiveMediaUploads / the
 // durable queue) sendMedia awaits SQLite, the queue persist and media/exists —
@@ -828,7 +841,6 @@ export default function useChatLogic({ navigation, route }) {
   const backgroundAwayTimeoutRef = useRef(null);
   const lastInteractionAtRef = useRef(Date.now());
   const queuedManualPresenceRef = useRef([]);
-  const queuedMediaStatusRef = useRef([]);
   const queuedMediaUploadsRef = useRef([]);
   const mediaUploadQueueInFlightRef = useRef(false);
   // tempIds with an upload currently running. Queue rows are persisted BEFORE
@@ -851,8 +863,6 @@ export default function useChatLogic({ navigation, route }) {
   // survives even when the optimistic SQLite write lost a WAL-lock race.
   const rehydratePendingUploadBubblesRef = useRef(async () => {});
   const reconcileStaleSendingMediaRef = useRef(async () => {});
-  const mediaStatusInFlightRef = useRef(false);
-  const mediaStatusProcessedRef = useRef(new Set());
   const presenceUpdateVersionRef = useRef(0);
   const readMarkTimeoutRef = useRef(null);
   const lastMessageSyncAtRef = useRef(0);
@@ -1017,12 +1027,19 @@ export default function useChatLogic({ navigation, route }) {
     // 3s, 6s, 12s, 24s — long enough for a flapping link to settle, short
     // enough that the bubble never looks stuck.
     const delay = Math.min(3000 * (2 ** Math.max(0, attempt)), 24000);
-    const timer = setTimeout(() => {
+    const timer = setTimeout(async () => {
       timers.delete(tempId);
-      try { flushQueuedMediaUploadsRef.current?.().catch(() => {}); } catch { /* best effort */ }
+      let outcome = null;
+      try { outcome = await flushQueuedMediaUploadsRef.current?.(); } catch { /* best effort */ }
+      // Offline right now: the reconnect flush normally takes over, but a link
+      // that never flips NetInfo (weak Wi-Fi) would leave the row parked for
+      // good — keep a slow heartbeat until the flush can actually run.
+      if (outcome === 'offline') scheduleMediaRetryRef.current?.(tempId, Math.max(attempt, 2));
     }, delay);
     timers.set(tempId, timer);
   }, []);
+  const scheduleMediaRetryRef = useRef(null);
+  scheduleMediaRetryRef.current = scheduleMediaRetry;
   useEffect(() => () => {
     mediaRetryTimersRef.current.forEach((t) => clearTimeout(t));
     mediaRetryTimersRef.current.clear();
@@ -1037,11 +1054,6 @@ export default function useChatLogic({ navigation, route }) {
   const [muteUntil, setMuteUntil] = useState(item?.muteUntil || null);
   const [editingMessage, setEditingMessage] = useState(null);
   const [replyTarget, setReplyTarget] = useState(null);
-
-  const buildMediaStatusQueueStorageKey = useCallback(
-    () => `${MEDIA_STATUS_QUEUE_KEY}_${currentUserIdRef.current || 'anon'}`,
-    []
-  );
 
   const buildMediaUploadQueueStorageKey = useCallback(
     () => `${MEDIA_UPLOAD_QUEUE_KEY}_${currentUserIdRef.current || 'anon'}`,
@@ -1157,31 +1169,12 @@ export default function useChatLogic({ navigation, route }) {
     };
   }, [normalizeOutboundMessageType]);
 
-  const persistMediaStatusQueue = useCallback(async (queueItems) => {
-    try {
-      await AsyncStorage.setItem(buildMediaStatusQueueStorageKey(), JSON.stringify(queueItems || []));
-    } catch (error) {
-      console.error('persistMediaStatusQueue error', error);
-    }
-  }, [buildMediaStatusQueueStorageKey]);
-
+  // Download reports (sender's blue tick) live in the app-wide
+  // services/mediaDownloadReport queue; loading it here just kicks a flush of
+  // anything left pending (same AsyncStorage key as before).
   const loadQueuedMediaStatusUpdates = useCallback(async () => {
-    try {
-      const raw = await AsyncStorage.getItem(buildMediaStatusQueueStorageKey());
-      const parsed = raw ? JSON.parse(raw) : [];
-      const queue = Array.isArray(parsed) ? parsed : [];
-      queuedMediaStatusRef.current = queue;
-      queue.forEach((item) => {
-        const key = buildMediaStatusEventKey(item?.chatId, item?.messageId);
-        if (key && item?.isMediaDownloaded === true) {
-          mediaStatusProcessedRef.current.add(key);
-        }
-      });
-    } catch (error) {
-      console.error('loadQueuedMediaStatusUpdates error', error);
-      queuedMediaStatusRef.current = [];
-    }
-  }, [buildMediaStatusQueueStorageKey, buildMediaStatusEventKey]);
+    flushMediaDownloadReports().catch(() => {});
+  }, []);
 
   const persistMediaUploadQueue = useCallback(async (queueItems) => {
     try {
@@ -1211,6 +1204,20 @@ export default function useChatLogic({ navigation, route }) {
           pausedIds.forEach((id) => { next[id] = true; });
           return next;
         });
+      }
+      // Resumable rows (chunked session with a server offset) come back with
+      // their real percent — the ring showed 2% after a relaunch although the
+      // resume continues from the stored offset.
+      const restored = {};
+      rows.forEach((row) => {
+        const off = Number(row?.chunkSession?.offset || 0);
+        const size = Number(row?.chunkSession?.totalBytes || row?.mediaObj?.file?.size || 0);
+        if (row?.tempId && off > 0 && size > 0 && off < size) {
+          restored[String(row.tempId)] = Math.max(0.02, Math.min(0.98, off / size));
+        }
+      });
+      if (Object.keys(restored).length > 0) {
+        setUploadProgress((prev) => ({ ...restored, ...prev }));
       }
     } catch (error) {
       console.error('loadQueuedMediaUploads error', error);
@@ -1825,7 +1832,7 @@ export default function useChatLogic({ navigation, route }) {
       if (queuedManualPresenceRef.current.length > 0) {
         flushQueuedManualPresence();
       }
-      if (queuedMediaStatusRef.current.length > 0) {
+      if (hasPendingMediaDownloadReports()) {
         flushQueuedMediaStatusUpdates();
       }
       // Auto-resume queued/interrupted media uploads on reconnect (WhatsApp
@@ -3102,7 +3109,10 @@ export default function useChatLogic({ navigation, route }) {
       downloadStatus: Boolean(normalizedPayload?.isMediaDownloaded || incomingLocalUri)
         ? MEDIA_DOWNLOAD_STATUS.DOWNLOADED
         : MEDIA_DOWNLOAD_STATUS.NOT_DOWNLOADED,
-      reactions: sanitizeReactions(apiMsg?.reactions),
+      // Reaction sync rule: field MISSING (undefined/null) = server said nothing →
+      // undefined, so SQLite keeps the local reactions. Field PRESENT but empty
+      // ([] / {}) = server says "no reactions" → {} so the stale local copy clears.
+      reactions: apiMsg?.reactions == null ? undefined : (sanitizeReactions(apiMsg.reactions) || {}),
       mentions: incomingMentions,
       isEdited: Boolean(apiMsg?.isEdited || apiMsg?.editedAt || apiMsg?.is_edited || pendingEdit),
       editedAt: (pendingEdit ? pendingEdit.editedAt : null) || apiMsg?.editedAt || apiMsg?.edited_at || null,
@@ -3532,16 +3542,47 @@ export default function useChatLogic({ navigation, route }) {
     // Secondary index: content-based dedup for messages with same sender+text+time
     const contentKeyMap = new Map();
 
+    // Client-minted ids (`temp_…`, the media pipeline's `msg_…`) are not a
+    // server identity: a row carrying one is a provisional copy.
+    const isProvisionalId = (v) => /^(msg_|temp_)/i.test(String(v || ''));
+    const linkTemp = (tempKey, serverKey) => {
+      if (!tempKey || !serverKey || tempKey === serverKey) return;
+      const prev = tempToServerMap.get(tempKey);
+      // A real server id always wins over a provisional one.
+      if (!prev || (isProvisionalId(prev) && !isProvisionalId(serverKey))) tempToServerMap.set(tempKey, serverKey);
+    };
     messagesArray.forEach(msg => {
       // Build cross-reference: if a message has both tempId and serverMessageId, link them
       if (msg.tempId && msg.serverMessageId && msg.tempId !== msg.serverMessageId) {
-        tempToServerMap.set(msg.tempId, msg.serverMessageId);
+        linkTemp(msg.tempId, msg.serverMessageId);
+      }
+      // A confirmed row names its send's temp id as clientMessageId (SQLite
+      // rows carry no temp_id): link it too, or the stale temp copy rendered
+      // as a second "Failed • Tap to retry" bubble beside the delivered one.
+      const confirmedId = msg.serverMessageId || msg.id;
+      if (msg.clientMessageId && confirmedId && !isProvisionalId(confirmedId)) {
+        linkTemp(msg.clientMessageId, confirmedId);
       }
     });
 
     const mergeInto = (key, msg) => {
       if (uniqueMap.has(key)) {
         const existing = uniqueMap.get(key);
+
+        // Real server row vs a provisional copy of the same send: the server
+        // row wins (its id is what receipts/edits/deletes address); keep the
+        // provisional copy's local file so the sender's preview stays.
+        const existingProv = isProvisionalId(existing.serverMessageId || existing.id);
+        const msgProv = isProvisionalId(msg.serverMessageId || msg.id);
+        if (existingProv !== msgProv) {
+          const [real, prov] = msgProv ? [existing, msg] : [msg, existing];
+          uniqueMap.set(key, {
+            ...real,
+            localUri: real.localUri || prov.localUri || null,
+            previewUrl: real.previewUrl || prov.previewUrl || null,
+          });
+          return;
+        }
 
         // Prefer the version with serverMessageId (server-confirmed)
         if (msg.serverMessageId && !existing.serverMessageId) {
@@ -3579,9 +3620,13 @@ export default function useChatLogic({ navigation, route }) {
       // NOTE: mediaId is deliberately NOT an identity key — the sha256 dedupe
       // gives two different messages the same mediaId when the same file is
       // sent twice, and keying on it collapsed them into one bubble.
+      // A provisional row (temp_/msg_ id) whose send is linked to a REAL server
+      // id keys on that id, so it merges into the confirmed row.
+      const linkedReal = msg.tempId ? tempToServerMap.get(msg.tempId) : null;
       let key =
+        (linkedReal && !isProvisionalId(linkedReal) && isProvisionalId(msg.serverMessageId || msg.id) ? linkedReal : null) ||
         msg.serverMessageId ||
-        (msg.tempId && tempToServerMap.get(msg.tempId)) ||
+        linkedReal ||
         msg.id ||
         msg.tempId ||
         null;
@@ -3746,6 +3791,18 @@ export default function useChatLogic({ navigation, route }) {
             const id = String(m.id || m.tempId || '');
             if (!id || m.status !== 'sending') continue;
             if (!sameId(m.senderId, currentUser)) continue;
+            // Cancelled by the user, but SQLite still says 'sending' (older
+            // builds could not persist the cancel): show it as cancelled — the
+            // ↻ retry — instead of a dead upload ring. Nothing is sent.
+            if (
+              (queuedMediaUploadsRef.current || []).some((q) => String(q?.tempId || '') === id && q?.cancelled === true)
+              && !activeMediaUploadTempIdsRef.current.has(id)
+              && !globalActiveMediaUploads.has(id)
+            ) {
+              m.status = 'cancelled';
+              SqliteWriter.enqueue('updateMessageStatus', { id, status: 'cancelled' }).catch(() => {});
+              continue;
+            }
             // Unknown/garbled age falls through to the old behaviour (age → huge).
             const rowAgeMs = Date.now()
               - (Number(m.timestamp) || Date.parse(m.createdAt) || 0);
@@ -3957,9 +4014,11 @@ export default function useChatLogic({ navigation, route }) {
                 localUri: null,
               };
             }
-            // Always prefer in-memory reactions over SQLite — optimistic updates are more recent
+            // Prefer in-memory reactions when the SQLite row has NONE stored (NULL) —
+            // optimistic updates are more recent. A stored '{}' (read back as {}) is
+            // the server saying "no reactions" and wins (reaction sync rule).
             if (prevMsg.reactions && typeof prevMsg.reactions === 'object' && Object.keys(prevMsg.reactions).length > 0) {
-              if (!m.reactions || typeof m.reactions !== 'object' || Object.keys(m.reactions).length === 0) {
+              if (m.reactions == null) {
                 patch = { ...(patch || {}), reactions: prevMsg.reactions };
               }
             }
@@ -5116,203 +5175,36 @@ export default function useChatLogic({ navigation, route }) {
     }
   }, []);
 
-  const emitMediaStatusUpdate = useCallback((payload) => {
-    return new Promise((resolve, reject) => {
-      const socket = socketRef.current || getSocket();
-      if (!socket || !isSocketConnected()) {
-        reject(new Error('socket_not_connected'));
-        return;
-      }
+  // Thin wrappers over services/mediaDownloadReport (same names/shape as the
+  // old in-hook queue so call sites and the hook's return value are unchanged).
+  const flushQueuedMediaStatusUpdates = useCallback(() => flushMediaDownloadReports(), []);
 
-      const timeoutId = setTimeout(() => {
-        cleanup();
-        reject(new Error('media_status_timeout'));
-      }, MEDIA_STATUS_ACK_TIMEOUT_MS);
-
-      const cleanup = () => {
-        clearTimeout(timeoutId);
-        socket.off('message:media:update:response', onResponse);
-      };
-
-      const matchesPayload = (source = {}) => {
-        const responseMessageId = normalizeId(source?.messageId || source?.id || source?._id);
-        const responseChatId = normalizeId(source?.chatId || source?.chat || source?.roomId);
-        return sameId(responseMessageId, payload?.messageId) && sameId(responseChatId, payload?.chatId);
-      };
-
-      const onResponse = (responseData) => {
-        const source = responseData?.data || responseData || {};
-        if (!matchesPayload(source)) return;
-        cleanup();
-        if (source?.status === false || source?.success === false || responseData?.status === false) {
-          reject(new Error(source?.message || responseData?.message || 'media_status_update_failed'));
-          return;
-        }
-        resolve(responseData);
-      };
-
-      socket.on('message:media:update:response', onResponse);
-
-      socket.emit('message:media:update', payload, (ack) => {
-        if (!ack) return;
-        const ackSource = ack?.data || ack;
-        if (!matchesPayload(ackSource)) return;
-        cleanup();
-        if (ack?.status === false || ackSource?.status === false || ackSource?.success === false) {
-          reject(new Error(ackSource?.message || ack?.message || 'media_status_update_failed'));
-          return;
-        }
-        resolve(ack);
-      });
+  const queueMediaStatusUpdate = useCallback(async ({ messageId, chatId: targetChatId, deviceId, isMediaDownloaded = true }) => {
+    await reportMediaDownloaded({
+      messageId,
+      chatId: targetChatId || chatIdRef.current,
+      deviceId,
+      isMediaDownloaded,
     });
   }, []);
 
-  const flushQueuedMediaStatusUpdates = useCallback(async () => {
-    if (mediaStatusInFlightRef.current) return;
-
-    const socket = socketRef.current || getSocket();
-    if (!socket || !isSocketConnected() || !isConnected) {
-      return;
-    }
-
-    mediaStatusInFlightRef.current = true;
-    try {
-      const nowTs = Date.now();
-      const queue = [...(queuedMediaStatusRef.current || [])];
-      const nextQueue = [];
-
-      for (const queued of queue) {
-        const normalizedMessageId = normalizeId(queued?.messageId);
-        const normalizedChatId = normalizeId(queued?.chatId);
-        const eventKey = buildMediaStatusEventKey(normalizedChatId, normalizedMessageId);
-
-        if (!normalizedMessageId || !normalizedChatId) {
-          continue;
-        }
-
-        const messageDeleted = allMessages.some((msg) => {
-          const msgId = normalizeId(msg?.serverMessageId || msg?.id || msg?.tempId || msg?.mediaId);
-          if (!sameId(msgId, normalizedMessageId)) return false;
-          return msg?.isDeleted || isDeletedForUser(msg?.deletedFor, currentUserIdRef.current) || msg?.type === 'system';
-        });
-        if (messageDeleted) {
-          if (eventKey) mediaStatusProcessedRef.current.delete(eventKey);
-          continue;
-        }
-
-        if (Number(queued?.nextAttemptAt || 0) > nowTs) {
-          nextQueue.push(queued);
-          continue;
-        }
-
-        try {
-          await emitMediaStatusUpdate({
-            messageId: normalizedMessageId,
-            chatId: normalizedChatId,
-            deviceId: queued?.deviceId,
-            isMediaDownloaded: true,
-          });
-          if (eventKey) mediaStatusProcessedRef.current.add(eventKey);
-        } catch (error) {
-          const attempts = Number(queued?.attempts || 0) + 1;
-          const cappedAttempts = Math.min(attempts, MEDIA_STATUS_MAX_RETRIES);
-          const retryDelay = MEDIA_STATUS_BASE_RETRY_DELAY_MS * Math.pow(2, Math.max(0, cappedAttempts - 1));
-          nextQueue.push({
-            ...queued,
-            attempts: cappedAttempts,
-            nextAttemptAt: Date.now() + retryDelay,
-            lastError: error?.message || 'media_status_update_failed',
-          });
-        }
-      }
-
-      queuedMediaStatusRef.current = nextQueue;
-      await persistMediaStatusQueue(nextQueue);
-    } finally {
-      mediaStatusInFlightRef.current = false;
-    }
-  }, [allMessages, buildMediaStatusEventKey, emitMediaStatusUpdate, isConnected, persistMediaStatusQueue]);
-
-  const queueMediaStatusUpdate = useCallback(async ({ messageId, chatId: targetChatId, deviceId, isMediaDownloaded = true }) => {
-    const normalizedMessageId = normalizeId(messageId);
-    const normalizedChatId = normalizeId(targetChatId || chatIdRef.current);
-    if (!normalizedMessageId || !normalizedChatId || !isMediaDownloaded) return;
-
-    const eventKey = buildMediaStatusEventKey(normalizedChatId, normalizedMessageId);
-    if (!eventKey) return;
-
-    const existingQueue = [...(queuedMediaStatusRef.current || [])];
-    const existingIdx = existingQueue.findIndex((item) => (
-      sameId(item?.messageId, normalizedMessageId) && sameId(item?.chatId, normalizedChatId)
-    ));
-
-    const queueItem = {
-      messageId: normalizedMessageId,
-      chatId: normalizedChatId,
-      deviceId,
-      isMediaDownloaded: true,
-      attempts: 0,
-      nextAttemptAt: Date.now(),
-      updatedAt: Date.now(),
-    };
-
-    if (existingIdx >= 0) {
-      existingQueue[existingIdx] = {
-        ...existingQueue[existingIdx],
-        ...queueItem,
-      };
-    } else if (!mediaStatusProcessedRef.current.has(eventKey)) {
-      existingQueue.push(queueItem);
-    }
-
-    queuedMediaStatusRef.current = existingQueue;
-    await persistMediaStatusQueue(existingQueue);
-    await flushQueuedMediaStatusUpdates();
-  }, [buildMediaStatusEventKey, flushQueuedMediaStatusUpdates, persistMediaStatusQueue]);
-
   const retryMediaStatusUpdate = useCallback(async ({ messageId, chatId: targetChatId }) => {
-    const normalizedMessageId = normalizeId(messageId);
-    const normalizedChatId = normalizeId(targetChatId || chatIdRef.current);
-    if (!normalizedMessageId || !normalizedChatId) return;
-
     const deviceId = await getOrCreateDeviceId();
-    const nextQueue = [...(queuedMediaStatusRef.current || [])];
-    const idx = nextQueue.findIndex((item) => (
-      sameId(item?.messageId, normalizedMessageId) && sameId(item?.chatId, normalizedChatId)
-    ));
+    await retryMediaDownloadReport({ messageId, chatId: targetChatId || chatIdRef.current, deviceId });
+  }, [getOrCreateDeviceId]);
 
-    const patch = {
-      messageId: normalizedMessageId,
-      chatId: normalizedChatId,
-      deviceId,
-      isMediaDownloaded: true,
-      attempts: 0,
-      nextAttemptAt: Date.now(),
-      lastError: null,
-      updatedAt: Date.now(),
-    };
+  const retryAllFailedMediaStatusUpdates = useCallback(() => retryAllMediaDownloadReports(), []);
 
-    if (idx >= 0) {
-      nextQueue[idx] = { ...nextQueue[idx], ...patch };
-    } else {
-      nextQueue.push(patch);
-    }
-
-    queuedMediaStatusRef.current = nextQueue;
-    await persistMediaStatusQueue(nextQueue);
-    await flushQueuedMediaStatusUpdates();
-  }, [flushQueuedMediaStatusUpdates, getOrCreateDeviceId, persistMediaStatusQueue]);
-
-  const retryAllFailedMediaStatusUpdates = useCallback(async () => {
-    const nextQueue = (queuedMediaStatusRef.current || []).map((item) => ({
-      ...item,
-      nextAttemptAt: Date.now(),
-      lastError: null,
-    }));
-    queuedMediaStatusRef.current = nextQueue;
-    await persistMediaStatusQueue(nextQueue);
-    await flushQueuedMediaStatusUpdates();
-  }, [flushQueuedMediaStatusUpdates, persistMediaStatusQueue]);
+  // While this chat is open, drop queued reports for messages it shows as
+  // deleted/system (what the old in-hook flush did with allMessages).
+  useEffect(() => registerMediaDownloadReportDropCheck((item) => {
+    if (!sameId(item?.chatId, chatIdRef.current)) return false;
+    return (allMessagesRef.current || []).some((msg) => {
+      const msgId = normalizeId(msg?.serverMessageId || msg?.id || msg?.tempId || msg?.mediaId);
+      if (!sameId(msgId, item?.messageId)) return false;
+      return msg?.isDeleted || isDeletedForUser(msg?.deletedFor, currentUserIdRef.current) || msg?.type === 'system';
+    });
+  }), []);
 
   const requestUserPresence = useCallback(() => {
     const socket = socketRef.current || getSocket();
@@ -6574,10 +6466,12 @@ export default function useChatLogic({ navigation, route }) {
         handleDeleteMessage(messageId, true, { deletedBy });
       } else {
         // Delete for me — only the user who deleted sees the removal.
-        // If we are the one who deleted, it was already handled optimistically.
+        // Ours (this device's optimistic delete, or ANOTHER device of ours):
+        // drop the row now — idempotent. refreshMessagesFromDB alone raced the
+        // app-wide SQLite delete and could keep the row on screen.
         // If another user deleted for themselves, we should NOT see any change.
         if (sameId(deletedBy, currentUserIdRef.current)) {
-          refreshMessagesFromDB();
+          handleDeleteMessage(messageId, false, { deletedBy });
         }
       }
     };
@@ -7016,6 +6910,22 @@ export default function useChatLogic({ navigation, route }) {
       }
     };
     registerSocketHandler('message:delete:me', onMessageDeleteMe);
+
+    // "Delete for me" done on another device of this user. SQLite + chat-list
+    // preview are handled app-wide (RealtimeChatContext → utils/hiddenMessageSync);
+    // here the open chat just drops the row.
+    const onMessageHidden = (data) => {
+      const source = data?.data || data;
+      if (!source || source.status === false || source.success === false) return;
+      const messageId = source?.messageId || source?._id || source?.id;
+      const chatId = source?.chatId || source?.groupId || source?.chat || source?.roomId;
+      const deletedBy = source?.deletedBy || source?.userId || null;
+      if (!messageId) return;
+      if (deletedBy && !sameId(deletedBy, currentUserIdRef.current)) return;
+      if (chatId && !sameId(chatId, currentChatId) && !sameId(chatId, groupOwnId)) return;
+      handleDeleteMessage(messageId, false, { deletedBy: deletedBy || currentUserIdRef.current });
+    };
+    registerSocketHandler('message:hidden', onMessageHidden);
 
     const onMessageDeleted = (data) => {
       const source = data?.data || data;
@@ -8988,7 +8898,9 @@ export default function useChatLogic({ navigation, route }) {
       const list = Array.isArray(mutatedMessages) ? mutatedMessages : [];
       const myId = normalizeId(currentUserIdRef.current);
       for (const doc of list) {
-        const mid = normalizeId(doc?._id || doc?.messageId || doc?.id);
+        // UUID messageId FIRST: local rows are keyed by it; `_id` is the Mongo
+        // id and matched no row, so every catch-up delete/edit was a no-op.
+        const mid = normalizeId(doc?.messageId || doc?._id || doc?.id);
         if (!mid) continue;
 
         if (doc?.isDeleted === true) {
@@ -9657,7 +9569,7 @@ export default function useChatLogic({ navigation, route }) {
         localUri,
       });
 
-      if (eventKey && !mediaStatusProcessedRef.current.has(eventKey)) {
+      if (eventKey && !isMediaDownloadReported(effectiveChatId, serverMsgId || mediaId)) {
         const deviceId = await getOrCreateDeviceId();
         await queueMediaStatusUpdate({
           messageId: serverMsgId || mediaId,
@@ -10009,6 +9921,15 @@ export default function useChatLogic({ navigation, route }) {
     const unregisterUploadAbort = registerUploadAbort(tempId, () => {
       try { uploadAbortController.abort(); } catch { /* best-effort */ }
     });
+    // Chunk offset this attempt starts from: an attempt that moved the server
+    // offset forward before the network dropped made real progress, so it
+    // must not count against the retry budget (a flaky link that keeps
+    // advancing would otherwise end in "Failed" after 4 drops).
+    const chunkOffsetAtStart = Number(
+      (options?.chunkSession
+        || (queuedMediaUploadsRef.current || []).find((q) => q?.tempId === tempId)?.chunkSession
+        || {})?.offset || 0,
+    );
 
     try {
       // Compress images (re-encode strips EXIF) + hash the final bytes for
@@ -10078,6 +9999,10 @@ export default function useChatLogic({ navigation, route }) {
             return;
           }
           if (idleFor > SINGLE_STALL_MS) {
+            // Stop the losing upload loop too — Promise.race does not cancel
+            // it, and an orphan loop waking up later raced the retry's PUTs
+            // (409 storms) on the same chunk session.
+            try { uploadAbortController.abort(); } catch { /* best-effort */ }
             reject(new Error(`upload stalled — no progress for ${Math.round(idleFor / 1000)}s`));
             return;
           }
@@ -10142,6 +10067,14 @@ export default function useChatLogic({ navigation, route }) {
       const uploadResponse = payloadData;
       const responseData = uploadResponse.data || uploadResponse;
       const deviceId = await getOrCreateDeviceId();
+      // Cancel tapped while the last bytes / the upload "complete" call were in
+      // flight: the file is on the server, but the user said "don't send".
+      // cancelMediaUpload already parked the queue row and marked the bubble
+      // 'cancelled' — do NOT overwrite it with 'uploaded' and emit. A retry
+      // re-runs the upload, which the server dedupes by sourceHash.
+      if (isUploadCancelled(tempId)) {
+        return { success: false, cancelled: true };
+      }
       const messagePayload = createMediaMessagePayload({
         uploadResponse: responseData,
         file: { ...uploadFile, sourceHash },
@@ -10332,10 +10265,25 @@ export default function useChatLogic({ navigation, route }) {
       // A status of 0 means the request never got an answer (transport). 408 and
       // 429 are the server telling us to come back later. Anything else with a
       // real status is the server's verdict, not a blip.
-      const isNetworkFailure =
+      let isNetworkFailure =
         /network request failed|network error|failed to fetch|request timed out|timeout|aborted|socket not connected|upload failed/i
           .test(message)
         && (!httpStatus || httpStatus === 408 || httpStatus === 429 || httpStatus >= 500);
+      // A source file that no longer exists (cleared cache, deleted from the
+      // gallery) ALSO surfaces as "Network error" from the RN uploader — it
+      // was retried forever as a network blip with a spinner that never
+      // ends. It can never succeed: fail it like WhatsApp does.
+      let sourceMissing = false;
+      if (isNetworkFailure && /^file:\/\//i.test(String(localSourceUri || ''))) {
+        try {
+          const srcInfo = await FileSystem.getInfoAsync(localSourceUri);
+          if (srcInfo && srcInfo.exists === false) {
+            isNetworkFailure = false;
+            sourceMissing = true;
+            console.warn('[SEND MEDIA] source file missing — not retrying', { fileName: file?.name });
+          }
+        } catch { /* unknown — keep the network classification */ }
+      }
 
       // A 4xx is the server saying this upload will NEVER succeed — blocked file
       // type, too large, malformed. The kill-safe queue row was persisted BEFORE
@@ -10348,19 +10296,32 @@ export default function useChatLogic({ navigation, route }) {
       const rejectionStatus = Number(
         err?.statusCode || err?.status || err?.response?.status || 0,
       );
-      const isPermanentRejection =
+      const isPermanentRejection = sourceMissing || (
         rejectionStatus >= 400 &&
         rejectionStatus < 500 &&
-        ![401, 408, 429].includes(rejectionStatus);
+        ![401, 408, 429].includes(rejectionStatus));
 
-      console.error('❌ [SEND MEDIA] Error:', {
-        message,
-        isConnected,
-        networkType,
-        fileUri: localSourceUri,
-        fileType: file?.type,
-        fileName: file?.name,
-      });
+      // Retryable transport failures are re-queued below — warn, don't raise
+      // the red dev overlay ("Network Error" here is a blip, not a dead end).
+      if (isNetworkFailure) {
+        // Network drop: the row stays queued and resumes by itself — an info
+        // line, not a ❌ (WhatsApp/Telegram never surface this as an error).
+        console.log('[SEND MEDIA] network interrupted — will resume automatically', {
+          message,
+          isConnected,
+          networkType,
+          fileName: file?.name,
+        });
+      } else {
+        console.error('❌ [SEND MEDIA] Error:', {
+          message,
+          isConnected,
+          networkType,
+          fileUri: localSourceUri,
+          fileType: file?.type,
+          fileName: file?.name,
+        });
+      }
 
       // A TRANSIENT transport error is not something the user has to act on —
       // the block below re-queues the task and it is retried automatically (and
@@ -10374,7 +10335,13 @@ export default function useChatLogic({ navigation, route }) {
       // outright.
       const queueSnapshot = [...(queuedMediaUploadsRef.current || [])];
       const existingIndex = queueSnapshot.findIndex((item) => item?.tempId === tempId);
-      const nextRetries = Number((existingIndex >= 0 ? queueSnapshot[existingIndex]?.retries : 0) || 0);
+      const chunkOffsetNow = Number(
+        (existingIndex >= 0 ? queueSnapshot[existingIndex]?.chunkSession?.offset : 0) || 0,
+      );
+      const progressed = isNetworkFailure && chunkOffsetNow > chunkOffsetAtStart;
+      const nextRetries = progressed
+        ? 0
+        : Number((existingIndex >= 0 ? queueSnapshot[existingIndex]?.retries : 0) || 0);
       const willAutoRetry = isNetworkFailure && nextRetries < MEDIA_UPLOAD_MAX_RETRIES;
       if (!willAutoRetry) markMediaFailed(tempId);
 
@@ -10416,7 +10383,7 @@ export default function useChatLogic({ navigation, route }) {
         registryClearUploadFlags(tempId);
       }
 
-      return { success: false, error: message, permanent: isPermanentRejection };
+      return { success: false, error: message, permanent: isPermanentRejection, progressed };
     } finally {
       unregisterUploadAbort();
       activeMediaUploadTempIdsRef.current.delete(tempId);
@@ -10432,8 +10399,12 @@ export default function useChatLogic({ navigation, route }) {
       setTimeout(() => {
         setUploadProgress((prev) => {
           // Keep the frozen percent on a paused/cancelled ring — the retry
-          // continues from it.
+          // continues from it. Same for a row still queued for an automatic
+          // retry (network drop): the chunked session resumes from the
+          // server's offset, so dropping the ring to 2% while offline read as
+          // "restarting from zero".
           if (isUploadPaused(tempId) || isUploadCancelled(tempId)) return prev;
+          if ((queuedMediaUploadsRef.current || []).some((q) => q?.tempId === tempId)) return prev;
           const next = { ...prev };
           delete next[tempId];
           return next;
@@ -10461,6 +10432,9 @@ export default function useChatLogic({ navigation, route }) {
             // Acked ('sent') or offline → nothing to do here (a late ack
             // self-heals; reconnect replay handles the offline case).
             if (m.status === 'sent' || !isSocketConnected()) return m;
+            // The user paused / cancelled it: parked on purpose, not a lost
+            // emit. This watchdog used to flip a ⏸ upload to "Failed" 12s later.
+            if (isUploadPaused(tempId) || isUploadCancelled(tempId) || m.status === 'cancelled') return m;
             // Did the FILE upload actually finish? A stashed emit payload is set
             // only after a successful upload; a real (non-temp) mediaId is the
             // durable signal. NOTE sendMessageViaSocket flips the row back to
@@ -10827,6 +10801,7 @@ export default function useChatLogic({ navigation, route }) {
                 return;
               }
               if (idleFor > STALL_MS) {
+                try { tileAbortController.abort(); } catch { /* best-effort */ }
                 reject(new Error(`upload stalled — no progress for ${Math.round(idleFor / 1000)}s`));
                 return;
               }
@@ -10955,6 +10930,11 @@ export default function useChatLogic({ navigation, route }) {
 
       setUploadProgress((prev) => ({ ...prev, [tempId]: 1 }));
       const deviceId = await getOrCreateDeviceId();
+      // Same late-cancel guard as the single-media path: never emit an album
+      // the user cancelled while its last upload was finishing.
+      if (isUploadCancelled(tempId)) {
+        return { success: false, cancelled: true };
+      }
       const first = uploaded[0];
       const messagePayload = {
         chatId: chatIdRef.current,
@@ -11122,8 +11102,12 @@ export default function useChatLogic({ navigation, route }) {
       setTimeout(() => {
         setUploadProgress((prev) => {
           // Keep the frozen percent on a paused/cancelled ring — the retry
-          // continues from it.
+          // continues from it. Same for a row still queued for an automatic
+          // retry (network drop): the chunked session resumes from the
+          // server's offset, so dropping the ring to 2% while offline read as
+          // "restarting from zero".
           if (isUploadPaused(tempId) || isUploadCancelled(tempId)) return prev;
+          if ((queuedMediaUploadsRef.current || []).some((q) => q?.tempId === tempId)) return prev;
           const next = { ...prev };
           delete next[tempId];
           return next;
@@ -11142,12 +11126,17 @@ export default function useChatLogic({ navigation, route }) {
   ]);
 
   const flushQueuedMediaUploads = useCallback(async () => {
-    if (mediaUploadQueueInFlightRef.current) return;
+    // Busy: a retry timer or reconnect landing while another flush (often a
+    // long video upload) runs used to be DROPPED — nothing re-scheduled it, so
+    // a row that hit a transient "Network Error" sat on 'sending' until the
+    // chat was reopened (seen: a 109MB video stuck ~40 min). Remember the ask;
+    // the running flush re-runs once it ends.
+    if (mediaUploadQueueInFlightRef.current) { globalMediaFlushPending = true; return 'busy'; }
     // APP-WIDE flush lock: the per-instance ref above dies on remount while
     // the old instance's flush keeps running — a chat-list reload then ran a
     // SECOND flush over the same rows and duplicated the album send.
-    if (globalMediaFlushInFlight) return;
-    if (!isConnected) return;
+    if (globalMediaFlushInFlight) { globalMediaFlushPending = true; return 'busy'; }
+    if (!isConnected) return 'offline';
 
     const queue = [...(queuedMediaUploadsRef.current || [])];
     if (queue.length === 0) return;
@@ -11184,6 +11173,24 @@ export default function useChatLogic({ navigation, route }) {
           doneIds.add(item.tempId);
           continue;
         }
+        // Rows re-read from SQLite after a restart carry no tempId — the
+        // confirmed copy only names it as clientMessageId. Without this check a
+        // stale queue row re-uploaded an ALREADY-DELIVERED video at boot (a
+        // second S3 object for a 100MB file; the server deduped the message).
+        const confirmedTwin = (allMessagesRef.current || []).find((m) => (
+          m?.clientMessageId === item?.tempId
+          && !/^(msg_|temp_)/i.test(String(m?.serverMessageId || m?.id || ''))
+        ));
+        if (confirmedTwin) {
+          doneIds.add(item.tempId);
+          continue;
+        }
+        try {
+          if (await ChatDatabase.hasConfirmedSend?.(item?.chatId || chatIdRef.current, item?.tempId)) {
+            doneIds.add(item.tempId);
+            continue;
+          }
+        } catch { /* best-effort — fall through to the re-send (server dedupes) */ }
         // User-paused AND user-cancelled rows stay parked (never auto-resumed
         // by reconnect/boot flushes) — only an explicit retry/resume tap
         // clears the flag; only message-delete discards the row.
@@ -11233,6 +11240,10 @@ export default function useChatLogic({ navigation, route }) {
         } else if (result?.paused || result?.cancelled) {
           // Parked mid-flush (paused OR reversibly cancelled) — keep the row
           // as-is (park flag already persisted); parking never burns a retry.
+        } else if (result?.progressed) {
+          // Bytes moved before the drop — budget reset (sendMedia already
+          // re-queued the row with retries 0 and scheduled the retry).
+          retryPatch.set(item?.tempId, 0);
         } else {
           retryPatch.set(item?.tempId, retries + 1);
           // Keep the ladder going without waiting for a reconnect or a reopen.
@@ -11253,7 +11264,12 @@ export default function useChatLogic({ navigation, route }) {
     } finally {
       mediaUploadQueueInFlightRef.current = false;
       globalMediaFlushInFlight = false;
+      if (globalMediaFlushPending) {
+        globalMediaFlushPending = false;
+        setTimeout(() => { flushQueuedMediaUploadsRef.current?.().catch(() => {}); }, 1000);
+      }
     }
+    return 'done';
   }, [isConnected, persistMediaUploadQueue, sendMedia, sendMediaGroup, markMediaFailed, scheduleMediaRetry]);
 
   flushQueuedMediaUploadsRef.current = flushQueuedMediaUploads;
@@ -11545,6 +11561,13 @@ export default function useChatLogic({ navigation, route }) {
     setAllMessages((prev) => prev.map((m) => (
       (m.tempId === tempId || m.id === tempId) ? { ...m, status: 'sending' } : m
     )));
+    // Persist it too: SQLite still says 'cancelled'/'failed', and any re-read
+    // during the upload (chat refresh, reopen) would paint that back over the
+    // live ring. The status coalescer lifts exactly those two into 'sending'.
+    try {
+      ChatCache.updateMessage(chatIdRef.current, tempId, { status: 'sending' });
+    } catch { /* cache is best-effort */ }
+    SqliteWriter.enqueue('updateMessageStatus', { id: tempId, status: 'sending' }).catch(() => {});
 
     const row = (queuedMediaUploadsRef.current || []).find((q) => q?.tempId === tempId);
     const albumFiles = row?.albumObj?.files || msg?.payload?.albumFiles || null;
@@ -11670,6 +11693,15 @@ export default function useChatLogic({ navigation, route }) {
       saveMessagesToLocal(updated);
       return updated;
     });
+    // The upsert above can NOT persist it: its merge keeps the higher-priority
+    // status, and 'sending' (1) outranks 'cancelled' (0) — after a restart the
+    // bubble came back as a stuck upload ring instead of the ↻ retry. Write it
+    // through the direct status path (same as markMediaFailed), which never
+    // touches a row the server already accepted.
+    try {
+      ChatCache.updateMessage(chatIdRef.current, tempId, { status: 'cancelled' });
+    } catch { /* cache is best-effort */ }
+    SqliteWriter.enqueue('updateMessageStatus', { id: tempId, status: 'cancelled' }).catch(() => {});
     return { success: true };
   }, [persistMediaUploadQueue, saveMessagesToLocal]);
 
@@ -11967,6 +11999,34 @@ export default function useChatLogic({ navigation, route }) {
     });
   }, []);
 
+  // Merge rows (from SQLite) into the displayed list, de-duping by id and
+  // re-sorting newest-first. Used by older-history paging and jumpToMessage.
+  const mergeRowsIntoWindow = useCallback((olderRows) => {
+    if (!olderRows || olderRows.length === 0) return;
+    setAllMessages(prev => {
+      const seenIds = new Set();
+      for (const m of prev) {
+        if (m.id) seenIds.add(m.id);
+        if (m.serverMessageId) seenIds.add(m.serverMessageId);
+        if (m.tempId) seenIds.add(m.tempId);
+      }
+      const newOnes = olderRows.filter(m => {
+        const ids = [m.id, m.serverMessageId, m.tempId].filter(Boolean);
+        return !ids.some(id => seenIds.has(id));
+      }).map(m => ({
+        ...m,
+        senderType: computeSenderType(m.senderId, currentUserIdRef.current) || m.senderType || null,
+      }));
+      if (newOnes.length === 0) return prev;
+      const merged = [...prev, ...newOnes];
+      merged.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+      // Grow the loaded-window floor so a later refreshMessagesFromDB reads
+      // the whole window and doesn't drop these older rows we just paged in.
+      loadedLimitRef.current = Math.max(loadedLimitRef.current || 0, merged.length);
+      return merged;
+    });
+  }, []);
+
   const loadMoreMessages = useCallback(async () => {
     if (isLoadingMore || loadMoreInFlightRef.current) return;
     if (!hasMoreMessages) return;
@@ -12001,33 +12061,7 @@ export default function useChatLogic({ navigation, route }) {
     try {
       const cid = chatIdRef.current;
 
-      // Merge a page of older rows (from SQLite) into the displayed list,
-      // de-duping by id and re-sorting newest-first.
-      const mergeOlderRows = (olderRows) => {
-        if (!olderRows || olderRows.length === 0) return;
-        setAllMessages(prev => {
-          const seenIds = new Set();
-          for (const m of prev) {
-            if (m.id) seenIds.add(m.id);
-            if (m.serverMessageId) seenIds.add(m.serverMessageId);
-            if (m.tempId) seenIds.add(m.tempId);
-          }
-          const newOnes = olderRows.filter(m => {
-            const ids = [m.id, m.serverMessageId, m.tempId].filter(Boolean);
-            return !ids.some(id => seenIds.has(id));
-          }).map(m => ({
-            ...m,
-            senderType: computeSenderType(m.senderId, currentUserIdRef.current) || m.senderType || null,
-          }));
-          if (newOnes.length === 0) return prev;
-          const merged = [...prev, ...newOnes];
-          merged.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
-          // Grow the loaded-window floor so a later refreshMessagesFromDB reads
-          // the whole window and doesn't drop these older rows we just paged in.
-          loadedLimitRef.current = Math.max(loadedLimitRef.current || 0, merged.length);
-          return merged;
-        });
-      };
+      const mergeOlderRows = mergeRowsIntoWindow;
 
       // STEP 1 — LOCAL-FIRST: page older rows straight from SQLite (timestamp
       // keyset cursor; immune to displayed-vs-DB count drift). No network, no
@@ -12136,7 +12170,93 @@ export default function useChatLogic({ navigation, route }) {
       setIsLoadingMore(false);
       loadMoreInFlightRef.current = false;
     }
-  }, [isLoadingMore, hasMoreMessages, messages, requestHistoryPage, normalizeIncomingMessage]);
+  }, [isLoadingMore, hasMoreMessages, messages, requestHistoryPage, normalizeIncomingMessage, mergeRowsIntoWindow]);
+
+  // Open the chat AT a message (search result, gallery "Show in chat", an old
+  // reply quote). Makes the target part of the displayed list and returns true,
+  // or false when it can't be found (deleted, cleared, or beyond the cap).
+  //  1. Already loaded → done.
+  //  2. In SQLite → load everything from the target up to now (+ a little older
+  //     context) so the list stays contiguous — no hole between target and now.
+  //  3. Not in SQLite → backfill older pages from the server (message:history,
+  //     beforeSeq — the same request scroll-up uses) until it lands, capped.
+  //     With a known `seq` (search/gallery results carry it) the backfill stops
+  //     as soon as it has passed that seq.
+  const jumpToMessage = useCallback(async ({ messageId, seq } = {}) => {
+    const idStr = normalizeId(messageId);
+    const cid = chatIdRef.current;
+    if (!idStr || !cid) return false;
+    const matches = (m) => [m?.serverMessageId, m?.id, m?.tempId, m?.clientMessageId, m?.messageId]
+      .some((v) => sameId(v, idStr));
+    if ((allMessagesRef.current || []).some(matches)) return true;
+
+    const findLocalRow = async () => {
+      try {
+        const row = await ChatDatabase.getMessage(idStr);
+        return row && sameId(row.chatId, cid) ? row : null;
+      } catch { return null; }
+    };
+
+    let row = await findLocalRow();
+    if (!row && !(await ChatDatabase.isHistoryFullyLoaded(cid))) {
+      const clearedAt = await ChatDatabase.getClearedAt(cid);
+      const targetSeq = Number(seq) > 0 ? Number(seq) : null;
+      for (let page = 0; page < JUMP_MAX_SERVER_PAGES && !row; page += 1) {
+        const beforeSeq = await ChatDatabase.getOldestSeq(cid);
+        // Known seq and we already hold everything down to it: the message is
+        // gone (deleted/cleared) — don't keep downloading older history.
+        if (targetSeq && beforeSeq && beforeSeq <= targetSeq) break;
+        const oldestTs = await ChatDatabase.getOldestMessageTimestamp(cid);
+        const resp = await requestHistoryPage({
+          chatId: cid,
+          beforeSeq,
+          beforeCreatedAt: oldestTs || 0,
+          limit: SOCKET_FETCH_LIMIT,
+          afterClearedAt: clearedAt || 0,
+        });
+        if (!resp.ok) break;
+        if (resp.messages.length > 0) {
+          const normalized = resp.messages.map(m => ({
+            ...normalizeIncomingMessage(m),
+            seq: (m.seq != null && !Number.isNaN(Number(m.seq))) ? Number(m.seq) : null,
+            synced: true,
+          }));
+          const CHUNK = 25;
+          for (let i = 0; i < normalized.length; i += CHUNK) {
+            await SqliteWriter.enqueue('upsertMessages', normalized.slice(i, i + CHUNK));
+            await new Promise(r => setTimeout(r, 0));
+          }
+          if (resp.messages.some((m) => [m?.messageId, m?._id, m?.clientMessageId].some((v) => sameId(v, idStr)))) {
+            row = await findLocalRow();
+          }
+        }
+        if (!resp.hasMore) {
+          await ChatDatabase.setHistoryFullyLoaded(cid);
+          break;
+        }
+      }
+      if (!row) row = await findLocalRow();
+    }
+    // A deleted-for-everyone row still shows as a placeholder — jumping to it is
+    // fine; a row the screen hides is caught by the caller (not in `messages`).
+    if (!row) return false;
+
+    const targetTs = Number(row.timestamp) || 0;
+    if (!targetTs) return false;
+    // Target → now, then a little older context below it.
+    const newer = await ChatDatabase.loadMessages(cid, {
+      limit: JUMP_MAX_WINDOW_ROWS,
+      afterTimestamp: targetTs - 1,
+      skipCleanup: true,
+    });
+    const older = await ChatDatabase.loadMessages(cid, {
+      limit: JUMP_OLDER_CONTEXT_ROWS,
+      beforeTimestamp: targetTs,
+      skipCleanup: true,
+    });
+    mergeRowsIntoWindow([...newer, ...older]);
+    return true;
+  }, [requestHistoryPage, normalizeIncomingMessage, mergeRowsIntoWindow]);
 
   /* ========== FIXED: Render status helper ========== */
   const renderStatusText = useCallback(() => {
@@ -12541,7 +12661,7 @@ export default function useChatLogic({ navigation, route }) {
     pausedUploads, pauseMediaUpload, resumeMediaUpload, cancelMediaUpload,
     markMediaRemovedLocally,
     retryMediaStatusUpdate, retryAllFailedMediaStatusUpdates,
-    onRefresh, loadMoreMessages, isLoadingMore, isBackfilling, hasMoreMessages,
+    onRefresh, loadMoreMessages, jumpToMessage, isLoadingMore, isBackfilling, hasMoreMessages,
     manualReloadMessages,
     refreshMessagesFromLocal,
     isChatMuted, muteUntil, toggleChatMute,

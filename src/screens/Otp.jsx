@@ -11,7 +11,6 @@ import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { performSessionReset, saveAuthSession, extractLoginSession } from "../services/sessionManager";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { getFCMToken } from "../firebase/fcmService";
-import { useDeviceLocation, fetchDeviceLocation } from "../contexts/DeviceLoc";
 
 function showToast(message) {
   if (Platform.OS === 'android') {
@@ -23,20 +22,7 @@ function showToast(message) {
 
 export default function Otp({ navigation, route }) {
     const deviceInfo = useDeviceInfo();
-    const { selectedCountry, phoneNumber, location: routeLocation, address: routeAddress } = route.params || {};
-    // Live device location from the shared DeviceLoc context — warmed up by
-    // Login.jsx's fire-and-forget fetch when the user requested the OTP.
-    // Route params remain as a fallback for older navigation paths.
-    const { location: ctxLocation, address: ctxAddress } = useDeviceLocation();
-    const location = ctxLocation || routeLocation;
-    const address = ctxAddress || routeAddress;
-    // Belt-and-braces: if the warm-up hasn't produced a fix yet (slow GPS /
-    // Login skipped), retry once on mount — the user still has to type the
-    // OTP, which gives it plenty of time. Fire-and-forget, never blocks.
-    useEffect(() => {
-      if (!ctxLocation) fetchDeviceLocation();
-      // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, []);
+    const { selectedCountry, phoneNumber } = route.params || {};
     const dispatch = useDispatch();
     const { isLoading, otpMessage, otpData, error } = useSelector((state) => state.authentication);
     const fadeAnim = useRef(new Animated.Value(0)).current;
@@ -139,16 +125,10 @@ export default function Otp({ navigation, route }) {
               memory: deviceInfo.memory,
               deviceYearClass: deviceInfo.deviceYearClass,
               fcmToken: deviceFcmToken || '',
-              "location": {
-              "lat": location?.coords?.latitude || 0,
-              "lng": location?.coords?.longitude || 0,
-              "street": address?.[0]?.street || "",
-              "city": address?.[0]?.city || "",
-              "state": address?.[0]?.state || "",
-              "country": address?.[0]?.country || "",
-              "zipCode": address?.[0]?.postalCode || "",
-              "timezone": address?.[0]?.timezone || ""
-             }
+              // No location at login: it needs the user's consent, and that
+              // answer does not exist yet at sign-in. Empty object keeps the
+              // payload shape the server already accepts.
+              location: {},
             },
           };
         

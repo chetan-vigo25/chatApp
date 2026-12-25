@@ -7,7 +7,6 @@ import {
 import { Ionicons } from "@expo/vector-icons";
 import { useTheme } from "../contexts/ThemeContext";
 import { useDeviceInfo } from "../contexts/DeviceInfoContext";
-import { useDeviceLocation } from "../contexts/DeviceLoc";
 import { useDispatch, useSelector } from "react-redux";
 import { emailLogin } from "../Redux/Reducer/Auth/Auth.reducer";
 import { verify2svService, resend2svService } from "../Redux/Services/Auth/Auth.Services";
@@ -16,9 +15,34 @@ import { performSessionReset, saveAuthSession, extractLoginSession } from "../se
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { APP_TAG_NAME } from '@env';
 
-// Password length bounds for the sign-in field.
+// Password bounds for the sign-in field. The server allows up to 72 BYTES
+// (UTF-8, the bcrypt limit), so the maximum is counted in bytes, not characters:
+// a Hindi letter or an emoji takes more than one byte. The minimum stays 4 so
+// accounts with an older short password can still sign in; the 8-character
+// minimum applies only when a new account sets its password (signup).
 const MIN_PASSWORD_LENGTH = 4;
-const MAX_PASSWORD_LENGTH = 10;
+const MAX_PASSWORD_BYTES = 72;
+// Input cap: high enough to see the "too long" error, low enough to stop an
+// endless paste.
+const PASSWORD_INPUT_MAX_CHARS = 80;
+
+// UTF-8 byte length without relying on TextEncoder.
+const utf8ByteLength = (str = '') => {
+  let bytes = 0;
+  for (let i = 0; i < str.length; i += 1) {
+    const code = str.charCodeAt(i);
+    if (code < 0x80) bytes += 1;
+    else if (code < 0x800) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < str.length) {
+      const next = str.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) { bytes += 4; i += 1; } else bytes += 3;
+    } else bytes += 3;
+  }
+  return bytes;
+};
+
+const isLoginPasswordValid = (password = '') =>
+  password.length >= MIN_PASSWORD_LENGTH && utf8ByteLength(password) <= MAX_PASSWORD_BYTES;
 
 function showToast(message) {
   if (Platform.OS === 'android') ToastAndroid.show(message, ToastAndroid.SHORT);
@@ -28,7 +52,6 @@ function showToast(message) {
 export default function LoginEmail({ navigation }) {
   const { theme, isDarkMode } = useTheme();
   const deviceInfo = useDeviceInfo();
-  const { location, address } = useDeviceLocation();
   const dispatch = useDispatch();
   const { isLoading } = useSelector((state) => state.authentication);
 
@@ -78,15 +101,14 @@ export default function LoginEmail({ navigation }) {
   // Username: just required — no length rule.
   const isUsernameValid = username.trim().length > 0;
 
-  // Password: must be MIN_PASSWORD_LENGTH–MAX_PASSWORD_LENGTH characters.
-  const passwordLen = password.length;
-  const passwordTooLong = passwordLen > MAX_PASSWORD_LENGTH;
-  const isPasswordValid = passwordLen >= MIN_PASSWORD_LENGTH && passwordLen <= MAX_PASSWORD_LENGTH;
+  // Password: at least MIN_PASSWORD_LENGTH characters, at most MAX_PASSWORD_BYTES bytes.
+  const passwordTooLong = utf8ByteLength(password) > MAX_PASSWORD_BYTES;
+  const isPasswordValid = isLoginPasswordValid(password);
   // "Too short" nags only after the field is blurred; "too long" shows immediately
   // (it's a definite error the moment they exceed the max).
   const showPasswordError = password.length > 0 && !isPasswordValid && (passwordTouched || passwordTooLong);
   const passwordErrorText = passwordTooLong
-    ? `Password must be at most ${MAX_PASSWORD_LENGTH} characters`
+    ? 'Password is too long'
     : `Password must be at least ${MIN_PASSWORD_LENGTH} characters`;
   const isFormValid = isUsernameValid && isPasswordValid;
 
@@ -96,18 +118,8 @@ export default function LoginEmail({ navigation }) {
     os: deviceInfo?.osName || Platform.OS,
     appVersion: deviceInfo?.appVersion || "1.0.0",
     fcmToken: fcmToken || "",
-    location: location && address?.[0]
-      ? {
-          lat: location.coords.latitude,
-          lng: location.coords.longitude,
-          street: address[0].street || "",
-          city: address[0].city || "",
-          state: address[0].state || "",
-          country: address[0].country || "",
-          zipCode: address[0].postalCode || "",
-          timezone: address[0].timezone || "",
-        }
-      : {},
+    // No location at login (needs consent, which does not exist yet at sign-in).
+    location: {},
   });
 
   // Shared tail of a successful login (normal password login AND 2SV verify).
@@ -191,18 +203,8 @@ export default function LoginEmail({ navigation }) {
         os: deviceInfo?.osName || Platform.OS,
         appVersion: deviceInfo?.appVersion || "1.0.0",
         fcmToken: fcmToken || "",
-        location: location && address?.[0]
-          ? {
-              lat: location.coords.latitude,
-              lng: location.coords.longitude,
-              street: address[0].street || "",
-              city: address[0].city || "",
-              state: address[0].state || "",
-              country: address[0].country || "",
-              zipCode: address[0].postalCode || "",
-              timezone: address[0].timezone || "",
-            }
-          : {},
+        // No location at login (needs consent, which does not exist yet at sign-in).
+        location: {},
       },
     };
 
@@ -330,9 +332,9 @@ export default function LoginEmail({ navigation }) {
                 placeholderTextColor={placeholderText}
                 value={password}
                 onChangeText={setPassword}
-                // Cap above the max so the user CAN exceed 10 and see the "too long"
-                // error, but can't type an unbounded string.
-                maxLength={MAX_PASSWORD_LENGTH + 10}
+                // Cap above the byte limit so the user CAN exceed it and see the
+                // "too long" error, but can't paste an unbounded string.
+                maxLength={PASSWORD_INPUT_MAX_CHARS}
                 onFocus={() => setPasswordFocused(true)}
                 onBlur={() => { setPasswordTouched(true); setPasswordFocused(false); }}
                 secureTextEntry={!showPassword}
