@@ -1,5 +1,6 @@
 import * as SQLite from 'expo-sqlite';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { normalizeStoredReactions } from '../utils/reactionShape';
 import * as FileSystem from 'expo-file-system/legacy';
 import { isMongoObjectId, sqlIsObjectId, dropAlternateIdTwins } from '../utils/messageIdentity';
 import { upsertWithRetry } from '../utils/catchupChunks';
@@ -998,7 +999,8 @@ const rowToMsg = (row) => {
     // pattern as mediaMeta); V11 columns kept as fallback for older writers.
     mediaGroupId: pp?.mediaGroupId || row.media_group_id || null,
     mediaItems: (Array.isArray(pp?.mediaItems) && pp.mediaItems.length ? pp.mediaItems : parseJSON(row.media_items)) || null,
-    reactions: parseJSON(row.reactions),
+    // Heals rows where a raw server ARRAY was stored (rendered as a bogus "0" key).
+    reactions: normalizeStoredReactions(parseJSON(row.reactions)),
     deliveredTo: parseJSON(row.delivered_to),
     readBy: parseJSON(row.read_by),
     payload: pp,
@@ -1876,8 +1878,12 @@ const _runInsert = async (db, msg, _retried = false) => {
     // Reaction sync rule: non-empty → stored; explicit empty {} → '{}' so the
     // COALESCE in the upsert below CLEARS a stale local copy; missing → NULL so
     // COALESCE keeps what the row already has.
+    // Server rows carry an ARRAY [{userId, emoji}] — always store the MAP.
     $reactions: (msg.reactions && typeof msg.reactions === 'object')
-      ? (Object.keys(msg.reactions).length > 0 ? JSON.stringify(msg.reactions) : '{}')
+      ? (() => {
+        const map = normalizeStoredReactions(msg.reactions);
+        return map && Object.keys(map).length > 0 ? JSON.stringify(map) : '{}';
+      })()
       : null,
     $delivered_to: msg.deliveredTo ? JSON.stringify(msg.deliveredTo) : null,
     $read_by: msg.readBy ? JSON.stringify(msg.readBy) : null,

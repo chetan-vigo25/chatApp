@@ -18,6 +18,10 @@ import { useRealtimeChatActions, useRealtimeChatSlice } from "./RealtimeChatCont
 const selectInactiveGroupIds = (s) => s?.inactiveGroupIds;
 import localStorageService from '../services/LocalStorageService';
 import ChatDatabase from '../services/ChatDatabase';
+import {
+  sanitizeReactions, parseReactionEvent, resolveReactionEvent, applyIncrementalReaction,
+  markReactionTap, settleReactionTap, isLatestReactionTap,
+} from '../utils/reactionSync';
 import { SCHEDULED_SYNC_EVENT } from '../utils/scheduledListSync';
 import { deriveMutationSeed } from '../utils/catchupChunks';
 import ContactDatabase from '../services/ContactDatabase';
@@ -326,36 +330,6 @@ const isDeletedForUser = (deletedFor, userId) => {
 // while null leaves the row to be resolved from its ids at render time.
 
 // Sanitize reactions from any source (API, SQLite, socket) into { emoji: { count, users } }
-const sanitizeReactions = (raw) => {
-  if (!raw || typeof raw !== 'object') return null;
-  // Handle array format: [ { emoji, userId }, ... ]
-  if (Array.isArray(raw)) {
-    const result = {};
-    for (const item of raw) {
-      if (!item || typeof item !== 'object') continue;
-      const emoji = item.emoji || item.key || item.type;
-      if (!emoji || typeof emoji !== 'string') continue;
-      if (!result[emoji]) result[emoji] = { count: 0, users: [] };
-      const uid = item.userId || item.user || item.reactedBy;
-      if (uid && !result[emoji].users.includes(String(uid))) result[emoji].users.push(String(uid));
-      if (Array.isArray(item.users)) {
-        for (const u of item.users) { const s = String(u); if (!result[emoji].users.includes(s)) result[emoji].users.push(s); }
-      }
-      result[emoji].count = result[emoji].users.length;
-    }
-    return Object.keys(result).length > 0 ? result : null;
-  }
-  // Handle object map — filter out invalid keys
-  const result = {};
-  for (const [k, v] of Object.entries(raw)) {
-    if (/^\d+$/.test(k) || !k || k === 'undefined' || k === 'null') continue;
-    if (v && typeof v === 'object' && Array.isArray(v.users) && v.users.length > 0) {
-      result[k] = { count: v.users.length, users: [...v.users] };
-    }
-  }
-  return Object.keys(result).length > 0 ? result : null;
-};
-
 const buildDeletePlaceholderText = (isDeletedBySelf) => (
   isDeletedBySelf ? 'You deleted this message' : 'This message was deleted'
 );
@@ -6640,66 +6614,21 @@ export default function useChatLogic({ navigation, route }) {
       });
     };
 
-    // Group reaction handler — processes broadcasts from server to all group members
+    // Group reaction handler — processes broadcasts from server to all group members.
+    // An event whose userId is ME is applied too (it may come from my web
+    // browser / another device); it is skipped only while this phone waits for
+    // the answer to its own tap. `reactions: []` clears. See utils/reactionSync.
     const onGroupReactionUpdate = (data) => {
       const source = data?.data || data;
-
-      // Extract fields from ALL levels (server nests differently per event)
-      const reactionUserId = source?.userId || data?.userId || source?.user || data?.senderId;
-      const emoji = source?.emoji || data?.emoji;
-      const action = source?.action || data?.action || (emoji ? 'add' : null);
-      const messageId = source?.messageId || data?.messageId || source?._id;
-
-      // Check group match
       if (!isGroupEvent(source) && !isGroupEvent(data)) return;
-      if (!messageId) return;
-
-      // If server sends full reactions map, apply for ALL users (no self-echo skip)
-      const rawReactions = source?.reactions || source?.reaction || data?.reactions;
-      if (rawReactions && typeof rawReactions === 'object') {
-        const normalized = sanitizeReactions(rawReactions);
-        if (normalized) {
-          applyReactionUpdate(messageId, () => normalized);
-          return;
-        }
+      const evt = parseReactionEvent(data);
+      const decision = resolveReactionEvent(evt, currentUserIdRef.current);
+      if (decision.skip) return;
+      if (decision.reactions) {
+        applyReactionUpdate(evt.ids, () => decision.reactions);
+        return;
       }
-
-      // Success confirmation without userId — sender already applied optimistically, skip
-      if (!reactionUserId) return;
-
-      // Self-echo for incremental — sender already applied, skip
-      if (sameId(reactionUserId, currentUserIdRef.current)) return;
-
-      if (!emoji) return;
-
-      // Apply incremental update for OTHER users' reactions
-      applyReactionUpdate(messageId, (reactions) => {
-        if (action === 'remove') {
-          const existing = reactions[emoji] || { count: 0, users: [] };
-          reactions[emoji] = {
-            count: Math.max(0, existing.count - 1),
-            users: existing.users.filter(u => String(u) !== String(reactionUserId)),
-          };
-          if (reactions[emoji].count === 0) delete reactions[emoji];
-        } else {
-          // Add — remove from all emojis first (one-reaction-per-user)
-          for (const [k, d] of Object.entries(reactions)) {
-            const idx = (d.users || []).findIndex(u => String(u) === String(reactionUserId));
-            if (idx !== -1) {
-              d.users.splice(idx, 1);
-              d.count = Math.max(0, d.count - 1);
-              if (d.count === 0) delete reactions[k];
-            }
-          }
-          const entry = reactions[emoji] || { count: 0, users: [] };
-          if (!entry.users.some(u => String(u) === String(reactionUserId))) {
-            entry.users.push(reactionUserId);
-          }
-          entry.count = entry.users.length;
-          reactions[emoji] = entry;
-        }
-        return reactions;
-      });
+      applyReactionUpdate(evt.ids, (reactions) => applyIncrementalReaction(reactions, decision.incremental));
     };
     registerSocketHandler('group:message:reaction:success', onGroupReactionUpdate);
     registerSocketHandler('group:message:reaction:update', onGroupReactionUpdate);
@@ -6736,84 +6665,34 @@ export default function useChatLogic({ navigation, route }) {
     registerSocketHandler('group:message:media:updated', onGroupMessageMediaUpdated);
 
     // ── 1-on-1 reaction: apply server's authoritative reaction state ──
+    // Server emits canonical messageId + _id (and echoes clientMessageId); all
+    // are tried. Own events from another device apply; only this phone's own
+    // in-flight tap is skipped. `reactions: []` clears. See utils/reactionSync.
     const applyServerReactions = (source) => {
-      // Server now emits canonical messageId + _id (and echoes clientMessageId).
-      // Try each in turn so we still match when the local copy was keyed by
-      // a temp id or only the Mongo _id.
-      const candidateIds = [
-        source?.messageId,
-        source?.message,
-        source?._id,
-        source?.id,
-        source?.clientMessageId,
-      ].filter(Boolean);
-      const messageId = candidateIds;
-      if (!messageId.length) {
+      const chatId = source?.chatId || source?.chat;
+      if (chatId && !sameId(chatId, currentChatId)) return;
+      const evt = parseReactionEvent(source, source?.action || null);
+      if (!evt.ids.length) {
         console.log('[Reaction] ⚠️ No messageId in source:', source);
         return;
       }
-      const chatId = source?.chatId || source?.chat;
-      if (chatId && !sameId(chatId, currentChatId)) return;
-
-      // If server sends full reactions (object map OR array), normalize and apply
-      const rawReactions = source?.reactions || source?.reaction;
-      if (rawReactions && typeof rawReactions === 'object') {
-        const normalized = sanitizeReactions(rawReactions);
-        if (normalized) {
-          console.log('[Reaction] Applying server reactions for', messageId, JSON.stringify(normalized));
-          applyReactionUpdate(messageId, () => normalized);
-          return;
-        }
-      }
-
-      // Otherwise apply incremental update from individual fields
-      const reactionUserId = source?.userId || source?.user || source?.reactedBy || source?.senderId;
-      const emoji = source?.emoji;
-      const action = source?.action;
-
-      if (!emoji || !reactionUserId) {
-        console.log('[Reaction] ⚠️ Missing emoji or userId for incremental update:', { emoji, reactionUserId });
+      const decision = resolveReactionEvent(evt, currentUserIdRef.current);
+      if (decision.skip) return;
+      if (decision.reactions) {
+        console.log('[Reaction] Applying server reactions for', evt.ids[0], JSON.stringify(decision.reactions));
+        applyReactionUpdate(evt.ids, () => decision.reactions);
         return;
       }
-
-      console.log('[Reaction] Applying incremental:', action, emoji, 'by', reactionUserId, 'on', messageId);
-
-      if (action === 'remove') {
-        applyReactionUpdate(messageId, (reactions) => {
-          const existing = reactions[emoji] || { count: 0, users: [] };
-          reactions[emoji] = {
-            count: Math.max(0, existing.count - 1),
-            users: existing.users.filter(u => String(u) !== String(reactionUserId)),
-          };
-          if (reactions[emoji].count === 0) delete reactions[emoji];
-          return reactions;
-        });
-      } else {
-        applyReactionUpdate(messageId, (reactions) => {
-          // Remove user from ALL emojis first (one-reaction-per-user)
-          for (const [k, d] of Object.entries(reactions)) {
-            const idx = d.users.findIndex(u => String(u) === String(reactionUserId));
-            if (idx !== -1) {
-              d.users.splice(idx, 1);
-              d.count = Math.max(0, d.count - 1);
-              if (d.count === 0) delete reactions[k];
-            }
-          }
-          const entry = reactions[emoji] || { count: 0, users: [] };
-          if (!entry.users.some(u => String(u) === String(reactionUserId))) {
-            entry.users.push(String(reactionUserId));
-          }
-          entry.count = entry.users.length;
-          reactions[emoji] = entry;
-          return reactions;
-        });
-      }
+      console.log('[Reaction] Applying incremental:', decision.incremental.action, decision.incremental.emoji, 'by', decision.incremental.userId, 'on', evt.ids[0]);
+      applyReactionUpdate(evt.ids, (reactions) => applyIncrementalReaction(reactions, decision.incremental));
     };
 
     // Dedup guard — broadcast and :response fire for the same reaction, only process once
     const reactionDedup = new Map();
-    const isReactionDuplicate = (messageId, emoji, userId) => {
-      const key = `${messageId}|${emoji}|${userId}`;
+    // The action is part of the key: an add followed by a remove within 2s
+    // (react, then take it back on the web) is two events, not a duplicate.
+    const isReactionDuplicate = (messageId, emoji, userId, action) => {
+      const key = `${messageId}|${emoji}|${userId}|${action}`;
       const now = Date.now();
       if (reactionDedup.has(key) && now - reactionDedup.get(key) < 2000) return true;
       reactionDedup.set(key, now);
@@ -6833,7 +6712,7 @@ export default function useChatLogic({ navigation, route }) {
       const mid = source?.messageId || source?.message || source?._id || source?.id;
       const emoji = source?.emoji;
       const uid = source?.userId || source?.user || source?.reactedBy || source?.senderId;
-      if (mid && emoji && uid && isReactionDuplicate(mid, emoji, uid)) return;
+      if (mid && emoji && uid && isReactionDuplicate(mid, emoji, uid, 'add')) return;
       applyServerReactions({ ...source, action: 'add' });
     };
     registerSocketHandler('message:reaction:added', onMessageReactionAdded);
@@ -6849,7 +6728,7 @@ export default function useChatLogic({ navigation, route }) {
       const mid = source?.messageId || source?.message || source?._id || source?.id;
       const emoji = source?.emoji;
       const uid = source?.userId || source?.user || source?.reactedBy || source?.senderId;
-      if (mid && emoji && uid && isReactionDuplicate(mid, emoji, uid)) return;
+      if (mid && emoji && uid && isReactionDuplicate(mid, emoji, uid, 'remove')) return;
       applyServerReactions({ ...source, action: 'remove' });
     };
     registerSocketHandler('message:reaction:removed', onMessageReactionRemoved);
@@ -6861,7 +6740,7 @@ export default function useChatLogic({ navigation, route }) {
       const mid = source?.messageId || source?._id || source?.id;
       const emoji = source?.emoji;
       const uid = source?.userId || source?.user || source?.senderId;
-      if (mid && emoji && uid && isReactionDuplicate(mid, emoji, uid)) return;
+      if (mid && emoji && uid && isReactionDuplicate(mid, emoji, uid, 'add')) return;
       applyServerReactions({ ...source, action: 'add' });
     };
     registerSocketHandler('message:reaction:add:response', onReactionAddResponse);
@@ -6872,7 +6751,7 @@ export default function useChatLogic({ navigation, route }) {
       const mid = source?.messageId || source?._id || source?.id;
       const emoji = source?.emoji;
       const uid = source?.userId || source?.user || source?.senderId;
-      if (mid && emoji && uid && isReactionDuplicate(mid, emoji, uid)) return;
+      if (mid && emoji && uid && isReactionDuplicate(mid, emoji, uid, 'remove')) return;
       applyServerReactions({ ...source, action: 'remove' });
     };
     registerSocketHandler('message:reaction:remove:response', onReactionRemoveResponse);
@@ -12417,6 +12296,11 @@ export default function useChatLogic({ navigation, route }) {
       return;
     }
 
+    // This phone now waits for the answer to its own tap: own-userId echoes
+    // for this message are skipped until then (other devices' are applied).
+    const tapIds = [msgId, targetMsg?.id, targetMsg?.serverMessageId, targetMsg?.tempId, targetMsg?.clientMessageId];
+    const tapSeq = markReactionTap(tapIds);
+
     // INSTANT UI update — no DB round-trip, no flicker
     updateReactionsInState(msgId, reactions);
 
@@ -12442,16 +12326,16 @@ export default function useChatLogic({ navigation, route }) {
         console.log('[GroupReaction] emit group:message:reaction:', reactionPayload);
         socket.emit('group:message:reaction', reactionPayload, (ack) => {
           console.log('[GroupReaction] ack:', JSON.stringify(ack));
+          settleReactionTap(tapIds, tapSeq);
           if (!ack) return;
+          // A newer tap on this message is in flight — its optimistic state wins.
+          if (!isLatestReactionTap(tapIds, tapSeq)) return;
           const source = ack?.data || ack;
-          // If server returns authoritative reactions, apply them
-          const rawReactions = source?.reactions || source?.reaction;
-          if (rawReactions && typeof rawReactions === 'object') {
-            const normalized = sanitizeReactions(rawReactions);
-            if (normalized) {
-              updateReactionsInState(msgId, normalized);
-              SqliteWriter.enqueue('updateReactions', { messageId: msgId, reactions: normalized }).catch(() => {});
-            }
+          // If server returns authoritative reactions, apply them ([] clears).
+          const authoritative = parseReactionEvent(source).fullMap;
+          if (authoritative) {
+            updateReactionsInState(msgId, authoritative);
+            SqliteWriter.enqueue('updateReactions', { messageId: msgId, reactions: authoritative }).catch(() => {});
           }
         });
       } else {
@@ -12467,12 +12351,16 @@ export default function useChatLogic({ navigation, route }) {
         console.log(`[Reaction] emit ${event}:`, reactionPayload);
         socket.emit(event, reactionPayload, (ack) => {
           console.log(`[Reaction] ${event} ack:`, JSON.stringify(ack));
+          settleReactionTap(tapIds, tapSeq);
           if (!ack) return;
+          if (!isLatestReactionTap(tapIds, tapSeq)) return;
           const source = ack?.data || ack;
-          // If server returns authoritative reactions map, apply it
-          if (source?.reactions && typeof source.reactions === 'object') {
-            updateReactionsInState(msgId, source.reactions);
-            SqliteWriter.enqueue('updateReactions', { messageId: msgId, reactions: source.reactions }).catch(() => {});
+          // If server returns authoritative reactions, apply them ([] clears).
+          // (Raw arrays used to be written straight into the MAP state.)
+          const authoritative = parseReactionEvent(source).fullMap;
+          if (authoritative) {
+            updateReactionsInState(msgId, authoritative);
+            SqliteWriter.enqueue('updateReactions', { messageId: msgId, reactions: authoritative }).catch(() => {});
           }
         });
       }
@@ -12517,6 +12405,11 @@ export default function useChatLogic({ navigation, route }) {
       return;
     }
 
+    // This phone now waits for the answer to its own tap: own-userId echoes
+    // for this message are skipped until then (other devices' are applied).
+    const tapIds = [msgId, targetMsg?.id, targetMsg?.serverMessageId, targetMsg?.tempId, targetMsg?.clientMessageId];
+    const tapSeq = markReactionTap(tapIds);
+
     // INSTANT UI update
     updateReactionsInState(msgId, reactions);
 
@@ -12541,15 +12434,14 @@ export default function useChatLogic({ navigation, route }) {
         console.log('[GroupReaction] emit remove:', removePayload);
         socket.emit('group:message:reaction', removePayload, (ack) => {
           console.log('[GroupReaction] remove ack:', JSON.stringify(ack));
+          settleReactionTap(tapIds, tapSeq);
           if (!ack) return;
+          if (!isLatestReactionTap(tapIds, tapSeq)) return;
           const source = ack?.data || ack;
-          const rawReactions = source?.reactions || source?.reaction;
-          if (rawReactions && typeof rawReactions === 'object') {
-            const normalized = sanitizeReactions(rawReactions);
-            if (normalized) {
-              updateReactionsInState(msgId, normalized);
-              SqliteWriter.enqueue('updateReactions', { messageId: msgId, reactions: normalized }).catch(() => {});
-            }
+          const authoritative = parseReactionEvent(source).fullMap;
+          if (authoritative) {
+            updateReactionsInState(msgId, authoritative);
+            SqliteWriter.enqueue('updateReactions', { messageId: msgId, reactions: authoritative }).catch(() => {});
           }
         });
       } else {
@@ -12562,11 +12454,14 @@ export default function useChatLogic({ navigation, route }) {
         console.log('[Reaction] emit message:reaction:remove:', reactionPayload);
         socket.emit('message:reaction:remove', reactionPayload, (ack) => {
           console.log('[Reaction] message:reaction:remove ack:', JSON.stringify(ack));
+          settleReactionTap(tapIds, tapSeq);
           if (!ack) return;
+          if (!isLatestReactionTap(tapIds, tapSeq)) return;
           const source = ack?.data || ack;
-          if (source?.reactions && typeof source.reactions === 'object') {
-            updateReactionsInState(msgId, source.reactions);
-            SqliteWriter.enqueue('updateReactions', { messageId: msgId, reactions: source.reactions }).catch(() => {});
+          const authoritative = parseReactionEvent(source).fullMap;
+          if (authoritative) {
+            updateReactionsInState(msgId, authoritative);
+            SqliteWriter.enqueue('updateReactions', { messageId: msgId, reactions: authoritative }).catch(() => {});
           }
         });
       }

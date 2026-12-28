@@ -38,6 +38,8 @@ import { pickMediaAvailability } from '../utils/mediaRef';
 import { applyEveryoneDeleteEvent, healDeletedLastMessages } from '../utils/privateDeleteSync';
 import { parseHiddenPayload, applyHiddenToStore, refreshChatPreviewAfterRemoval } from '../utils/hiddenMessageSync';
 import { syncPendingScheduled } from '../utils/scheduledListSync';
+import { applyReactionEventToStore } from '../utils/reactionSync';
+import { normalizeLastReaction } from '../utils/chatListReaction';
 
 const TYPING_TTL = 10000;
 const CHAT_HIGHLIGHT_TTL = 2000;
@@ -838,6 +840,9 @@ const buildStorageChatList = (state) => {
       // Business-API sender flag (read-only chat) must survive a cold start.
       ...(!isGroup && typeof chat?.isBusinessSender === 'boolean' ? { isBusinessSender: chat.isBusinessSender } : {}),
       lastMessage: chat?.lastMessage || {},
+      // Chat-list reaction line (utils/chatListReaction) — rides in raw_data,
+      // so it survives a cold start without a schema change.
+      lastReaction: chat?.lastReaction || null,
       unreadCount: Number(state?.unreadByChat?.[chatId] || chat?.unreadCount || 0),
       isPinned: Boolean(chat?.isPinned),
       isMuted: Boolean(chat?.isMuted),
@@ -989,6 +994,12 @@ const reducer = (state, action) => {
           chat.groupName = chat.chatName || '';
           chat.groupAvatar = chat.chatAvatar || null;
           chat.memberCount = chat.groupMembersCount || chat.memberCount || 0;
+        }
+
+        // Reaction line: object/null from the server wins, absent keeps prev
+        // (the `...prev, ...chat` merge below). Normalized to one shape.
+        if (Object.prototype.hasOwnProperty.call(chat, 'lastReaction')) {
+          chat.lastReaction = normalizeLastReaction(chat.lastReaction) ?? null;
         }
 
         // Map archived field
@@ -1930,6 +1941,27 @@ const reducer = (state, action) => {
       return state;
     }
 
+    case 'SET_CHAT_LAST_REACTION': {
+      // `chat:list:reaction`. ONLY the reaction line changes — never unread,
+      // order (lastMessageAt/updatedAt) or the last message itself.
+      const { chatId: rawId, groupId: rawGroupId, lastReaction, timestamp } = action.payload || {};
+      const cid = normalizeId(rawId);
+      const gid = normalizeId(rawGroupId);
+      const key = (cid && state.chatMap[cid])
+        ? cid
+        : (gid && state.chatMap[gid]) ? gid : findChatIdByGroupId(state.chatMap, gid || cid);
+      if (!key || !state.chatMap[key]) return state;
+      const existing = state.chatMap[key];
+      const next = normalizeLastReaction(lastReaction, timestamp) ?? null;
+      // An out-of-order older event must not replace a newer line.
+      if (next && existing.lastReaction?.at && next.at < existing.lastReaction.at) return state;
+      if (!next && !existing.lastReaction) return state;
+      return {
+        ...state,
+        chatMap: { ...state.chatMap, [key]: { ...existing, lastReaction: next } },
+      };
+    }
+
     case 'CLEAR_CHAT_HIGHLIGHT': {
       const chatId = action.payload;
       if (!chatId || !state.highlightByChat[chatId]) return state;
@@ -2065,6 +2097,12 @@ const reducer = (state, action) => {
               keepNewerLocal = exTs > 0 && inTs > 0 && exTs > inTs;
             }
           }
+        }
+
+        // Reaction line: same rule as HYDRATE_CHATS (object/null wins, absent
+        // keeps the current one).
+        if (item && Object.prototype.hasOwnProperty.call(item, 'lastReaction')) {
+          item.lastReaction = normalizeLastReaction(item.lastReaction, timestamp) ?? null;
         }
 
         const mergedBase = {
@@ -5511,6 +5549,48 @@ export function RealtimeChatProvider({ children }) {
     };
     socket.on('message:hidden', onMessageHiddenForStore);
 
+    // ─── REACTIONS WHILE THE CHAT IS CLOSED (SQLite, app-wide) ───
+    // useChatLogic only hears reactions while THAT chat is open, so a reaction
+    // made while it was closed — by the peer, a group member, or me on the web
+    // — was lost until a full re-fetch. Write it to the stored row; the open
+    // chat is skipped (its own listener already applies it). Own events are
+    // applied unless this phone's own tap is still in flight. utils/reactionSync.
+    const reactionStoreOpts = (forcedAction) => ({
+      currentUserId: stateRef.current?.currentUserId,
+      isChatOpen: (cid) => isChatOpenNow(stateRef, cid),
+      forcedAction,
+    });
+    const onGroupReactionForStore = (payload) => {
+      applyReactionEventToStore(payload, reactionStoreOpts(null)).catch(() => {});
+    };
+    const onPrivateReactionAddedForStore = (payload) => {
+      applyReactionEventToStore(payload, reactionStoreOpts('add')).catch(() => {});
+    };
+    const onPrivateReactionRemovedForStore = (payload) => {
+      applyReactionEventToStore(payload, reactionStoreOpts('remove')).catch(() => {});
+    };
+    const GROUP_REACTION_EVENTS = [
+      'group:message:reaction', 'group:message:reaction:update', 'group:message:reacted',
+      'group:reaction', 'group:reaction:update',
+    ];
+    GROUP_REACTION_EVENTS.forEach((ev) => socket.on(ev, onGroupReactionForStore));
+    socket.on('message:reaction:added', onPrivateReactionAddedForStore);
+    socket.on('message:reaction', onPrivateReactionAddedForStore);
+    socket.on('message:reaction:removed', onPrivateReactionRemovedForStore);
+
+    // ─── CHAT-LIST REACTION LINE ───
+    // {chatId, timestamp, lastReaction | null}. utils/chatListReaction.
+    const onChatListReaction = (payload) => {
+      const src = unwrapPayload(payload) || {};
+      if (!src?.chatId && !src?.groupId) return;
+      if (!Object.prototype.hasOwnProperty.call(src, 'lastReaction')) return;
+      dispatch({
+        type: 'SET_CHAT_LAST_REACTION',
+        payload: { chatId: src.chatId, groupId: src.groupId, lastReaction: src.lastReaction, timestamp: src.timestamp },
+      });
+    };
+    socket.on('chat:list:reaction', onChatListReaction);
+
     // ─── GROUP SOCKET LISTENERS ───
 
     // Confirmation: you successfully joined a group
@@ -6252,6 +6332,11 @@ export function RealtimeChatProvider({ children }) {
       () => socket.off('message:delete:everyone', onPrivateDeleteForStore),
       () => socket.off('message:deleted', onPrivateDeleteForStore),
       () => socket.off('message:hidden', onMessageHiddenForStore),
+      () => GROUP_REACTION_EVENTS.forEach((ev) => socket.off(ev, onGroupReactionForStore)),
+      () => socket.off('message:reaction:added', onPrivateReactionAddedForStore),
+      () => socket.off('message:reaction', onPrivateReactionAddedForStore),
+      () => socket.off('message:reaction:removed', onPrivateReactionRemovedForStore),
+      () => socket.off('chat:list:reaction', onChatListReaction),
       () => socket.off('group:joined', onGroupJoined),
       () => socket.off('group:left', onGroupLeft),
       () => socket.off('group:member:joined', onGroupMemberJoined),
@@ -7127,8 +7212,32 @@ export function RealtimeChatProvider({ children }) {
       isTyping: Boolean(typing?.isTyping),
       typingUserName: typing?.userName || null,
     });
+    // Group reaction line: the row's member list is usually partial, so the
+    // reactor's number / handle / privacy come from their own 1-1 row when
+    // the roster has nothing. ChatCard names them by the app rule.
+    let lastReactionUser;
+    const isGroupItem = item?.chatType === 'group' || item?.isGroup;
+    if (isGroupItem && item?.lastReaction?.userId) {
+      const rid = normalizeId(item.lastReaction.userId);
+      const me = normalizeId(state.currentUserId);
+      const pairId = me && rid ? `u_${[me, rid].sort().join('_')}` : null;
+      const dmId = (pairId && state.chatMap[pairId]) ? pairId : findChatIdByPeer(state.chatMap, rid, chatId);
+      const dm = dmId ? state.chatMap[dmId] : null;
+      const pu = dm?.peerUser || null;
+      if (pu) {
+        lastReactionUser = {
+          userId: rid,
+          mobileNumber: pu.mobileNumber || dm?.mobileNumber
+            || (pu.mobile?.number ? `${pu.mobile.code || ''}${pu.mobile.number}` : null),
+          userName: pu.userName || dm?.userName || null,
+          hideContact: pu.hideContact ?? dm?.hideContact,
+          fullName: pu.fullName || null,
+        };
+      }
+    }
     const out = {
       ...item,
+      ...(lastReactionUser ? { lastReactionUser } : {}),
       otherUser: item?.otherUser || item?.peerUser || {},
       unreadCount,
       timestampDisplay: formatRelativeTime(item?.lastMessageAt),

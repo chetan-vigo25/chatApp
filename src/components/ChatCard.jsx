@@ -8,6 +8,8 @@ import useDisplayName from '../hooks/useDisplayName';
 import { isSelfChat, selfChatLabel, selfIdentityOf } from '../utils/selfChat';
 import { usePeerProfileName } from '../services/peerProfileNameStore';
 import { useChatDraft } from '../services/chatDraftStore';
+import { getCurrentUserId } from '../services/currentUser';
+import { activeLastReaction, reactionLineText } from '../utils/chatListReaction';
 import MessageTypeIcon, { iconNameForEmoji, stripPreviewEmoji } from './MessageTypeIcon';
 import AppImage from './AppImage';
 import { avatarNameSource, getAvatarColor, getAvatarInitial, shouldShowAvatarInitial } from '../utils/avatarIdentity';
@@ -61,6 +63,44 @@ const ChatCard = ({
   // until it is sent or erased; "typing…" from the peer still wins.
   const draftText = useChatDraft(item?.chatId || item?._id);
   const showDraft = Boolean(draftText) && !isTyping;
+  const isGroupRow = Boolean(item?.chatType === 'group' || item?.isGroup);
+  // Reaction line (WhatsApp-style): below typing and draft, above the last
+  // message; gone once a newer message lands. utils/chatListReaction.
+  const lastReaction = (!isTyping && !showDraft) ? activeLastReaction(item) : null;
+  const reactionText = lastReaction
+    ? reactionLineText({
+        lastReaction,
+        isGroup: isGroupRow,
+        currentUserId: myProfile?._id || getCurrentUserId(),
+        // A group member by THIS viewer's rule: saved name → number → @handle.
+        nameOf: (uid) => {
+          if (!uid) return '';
+          const members = Array.isArray(item?.members) ? item.members
+            : (Array.isArray(item?.participants) ? item.participants : []);
+          const m = members.find((x) => String(x?.userId?._id || x?.userId || x?._id || x?.id || '') === String(uid)) || null;
+          const fromDm = String(item?.lastReactionUser?.userId || '') === String(uid) ? item.lastReactionUser : null;
+          // Roster entry first, the reactor's own 1-1 row fills what it lacks.
+          const base = (m && typeof m.userId === 'object') ? { ...m, ...m.userId } : (m || {});
+          const u = fromDm
+            ? {
+                ...fromDm,
+                ...Object.fromEntries(Object.entries(base).filter(([, v]) => v != null && v !== '')),
+              }
+            : base;
+          const mobile = u.mobileNumber
+            || (u.mobile?.number ? `${u.mobile.code || ''}${u.mobile.number}` : (typeof u.mobile === 'string' ? u.mobile : null));
+          return resolveName({
+            userId: uid,
+            phone: mobile || null,
+            pushName: u.fullName || u.name || null,
+            username: u.userName || u.username || null,
+            hideContact: Boolean(u.hideContact ?? u.privacySettings?.hideContact),
+            fallback: '',
+          });
+        },
+      })
+    : '';
+  const showReaction = Boolean(reactionText);
 
   // ── Translated summary ────────────────────────────────────────────────────
   //
@@ -85,7 +125,7 @@ const ChatCard = ({
     : getLastMessageText(item);
   // Media-type icon: drawn as a vector icon between the tick and the text; the
   // emoji marker is stripped from the string so it is not drawn twice.
-  const typeIconName = (!isTyping && !showDraft && !isLastMsgDeleted)
+  const typeIconName = (!isTyping && !showDraft && !showReaction && !isLastMsgDeleted)
     ? iconNameForEmoji(display?.icon, display?.body || display?.text)
     : null;
   const previewSource = typeIconName ? stripPreviewEmoji(summaryText, display?.icon) : summaryText;
@@ -279,7 +319,7 @@ const ChatCard = ({
             {/* Row 2: Preview + Meta */}
             <View style={styles.bottomRow}>
               <View style={styles.previewWrap}>
-                {!isTyping && !showDraft && !isLastMsgDeleted && renderMessageStatus(item)}
+                {!isTyping && !showDraft && !showReaction && !isLastMsgDeleted && renderMessageStatus(item)}
                 {typeIconName ? (
                   <MessageTypeIcon
                     name={typeIconName}
@@ -298,6 +338,21 @@ const ChatCard = ({
                   >
                     <Text style={[styles.draftLabel, { color: theme.colors.link }]}>Draft: </Text>
                     {getPreviewText(draftText.replace(/\s+/g, ' ').trim(), 38)}
+                  </Text>
+                ) : showReaction ? (
+                  <Text
+                    numberOfLines={1}
+                    maxFontSizeMultiplier={1.2}
+                    style={[
+                      styles.previewText,
+                      {
+                        color: theme.colors.secondaryTextColor,
+                        fontFamily: hasUnread ? 'Roboto-Medium' : 'Roboto-Regular',
+                      },
+                      needsSystemFont(reactionText) && { fontFamily: undefined, lineHeight: 22 },
+                    ]}
+                  >
+                    {getPreviewText(reactionText, 60)}
                   </Text>
                 ) : (
                 <Text
