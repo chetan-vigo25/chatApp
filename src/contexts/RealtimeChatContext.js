@@ -23,9 +23,10 @@ import { isFileNameCaption } from '../utils/mediaCaption';
 import OutboxWorker from '../services/OutboxWorker';
 import { useLocationTracking } from '../hooks/useLocationTracking';
 import { useAppUsageTracking } from '../hooks/useAppUsageTracking';
-import mediaDownloadManager, { MEDIA_DOWNLOAD_STATUS } from '../services/MediaDownloadManager';
+import mediaDownloadManager from '../services/MediaDownloadManager';
+import { autoDownloadMessage } from '../services/autoDownloadRunner';
+import { startAutoDownloadNetworkWatch } from '../services/autoDownloadNetworkWatch';
 import { startShareFanout } from '../services/shareFanout';
-import { shouldAutoDownloadNow, AUTO_DOWNLOAD_ENABLED } from '../services/autoDownloadSettings';
 import { setPeerIdentity, seedPeerIdentities } from '../services/contactNameStore';
 import { renderSystemMessage } from '../utils/systemMessage';
 import {
@@ -51,34 +52,15 @@ const CHAT_LIST_SAVE_DEBOUNCE_MS = 300;
 // matrix. The open-chat path (useChatLogic.handleReceivedMessage) has its own
 // trigger; MediaDownloadManager dedupes by mediaId (in-flight map + local
 // cache) so the two paths never download twice. Fire-and-forget.
-const AUTO_DOWNLOAD_MSG_TYPES = new Set(['image', 'photo', 'video', 'audio', 'file', 'document']);
 const maybeAutoDownloadIncomingMedia = (rawSource) => {
-  (async () => {
-    // HARD GATE: auto-download is disabled — downloads start ONLY from an
-    // explicit user tap (belt over the shouldAutoDownloadNow master switch).
-    if (!AUTO_DOWNLOAD_ENABLED) return;
-    const src = (rawSource?.data && typeof rawSource.data === 'object' &&
-      (rawSource.data.mediaUrl || rawSource.data.mediaId || rawSource.data.messageId))
-      ? rawSource.data
-      : rawSource;
-    if (!src) return;
-
-    const messageType = String(src?.messageType || src?.type || src?.mediaType || '').toLowerCase();
-    if (!AUTO_DOWNLOAD_MSG_TYPES.has(messageType)) return;
-    if (!src?.mediaUrl && !src?.mediaId) return;
-
-    const allowed = await shouldAutoDownloadNow(messageType);
-    if (!allowed) return;
-
-    const stateKey = String(src?.mediaId || src?.messageId || src?._id || '');
-    const state = stateKey ? mediaDownloadManager.getState(stateKey) : null;
-    if (state && (
-      state.status === MEDIA_DOWNLOAD_STATUS.DOWNLOADED ||
-      state.status === MEDIA_DOWNLOAD_STATUS.DOWNLOADING
-    )) return;
-
-    await mediaDownloadManager.download(src, { chatId: src?.chatId || null });
-  })().catch(() => {});
+  const src = (rawSource?.data && typeof rawSource.data === 'object' &&
+    (rawSource.data.mediaUrl || rawSource.data.mediaId || rawSource.data.messageId))
+    ? rawSource.data
+    : rawSource;
+  if (!src) return;
+  // One shared path for single media AND album tiles (services/autoDownloadRunner);
+  // before Step 19 an album in a closed chat was skipped here.
+  autoDownloadMessage(src, { myUserId: getCurrentUserId(), chatId: src?.chatId || src?.groupId || null });
 };
 
 // Mutation cursor lives in SQLite sync_meta (A-04); ChatDatabase migrate-reads
@@ -3097,6 +3079,10 @@ const RealtimeChatStoreContext = createContext(null);
 export function RealtimeChatProvider({ children }) {
   const [state, dispatch] = useReducer(reducer, initialState);
 
+  // Step 19: pause automatic downloads the new network/settings no longer
+  // allow, resume them when allowed again (event-driven, no polling).
+  useEffect(() => startAutoDownloadNetworkWatch(), []);
+
   // ─── External store over `state` ───
   // `stateRef` is assigned during render so a selector reading it mid-render
   // (and `useRealtimeChatStateRef` consumers) always sees the committed value;
@@ -3768,6 +3754,8 @@ export function RealtimeChatProvider({ children }) {
           // payload JSON so the thread can re-render "X added Y" with names
           // resolved locally after a reload.
           systemEvent: (source?.systemEvent && typeof source.systemEvent === 'object') ? source.systemEvent : null,
+          // Download-ticks marker — payload-only, see ChatDatabase.
+          ...(source?.downloadGate === true ? { downloadGate: true } : {}),
           // Call log details (duration/outcome) — see ChatDatabase pickCallFields.
           // A call that ends with the thread closed lands HERE; without this the
           // bubble showed no duration.
@@ -5275,6 +5263,16 @@ export function RealtimeChatProvider({ children }) {
 
       const resolvedMessageId = normalizeId(data?.messageId || data?._id);
 
+      // Auto-download for group media whose chat is closed (Step 17). Group
+      // messages arrive here, not through the message:new path above, so a
+      // closed group never auto-downloaded before. The gate inside skips own,
+      // deleted, view once, unavailable, gallery-deleted, paused, cancelled
+      // and already-downloaded media; MediaDownloadManager dedupes with the
+      // open-chat trigger.
+      if (!isSelf && !isSystemMsg) {
+        maybeAutoDownloadIncomingMedia({ ...data, groupId: groupId || data?.groupId, chatId });
+      }
+
       dispatch({
         type: 'INCOMING_GROUP_MESSAGE',
         payload: {
@@ -5383,6 +5381,8 @@ export function RealtimeChatProvider({ children }) {
           // account-name text the server had to bake in. Also rides the payload
           // JSON, so it survives the SQLite round-trip.
           systemEvent: (data?.systemEvent && typeof data.systemEvent === 'object') ? data.systemEvent : null,
+          // Download-ticks marker — payload-only, see ChatDatabase.
+          ...(data?.downloadGate === true ? { downloadGate: true } : {}),
           // Group call log details (duration/outcome).
           callDetails: data?.callDetails
             || ((data?.messageType || data?.type) === 'call' ? data?.payload : null) || null,

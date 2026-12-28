@@ -34,6 +34,7 @@ import GroupMemberSheet from '../../components/GroupMemberSheet';
 import useDisplayName from '../../hooks/useDisplayName';
 import FadeScrim, { easedStops } from '../../components/FadeScrim';
 import AppImage from '../../components/AppImage';
+import useChatAutoDownloadRule from '../../hooks/useChatAutoDownloadRule';
 const AVATAR_COLORS = ['#6C5CE7', '#00B894', '#E17055', '#0984E3', '#E84393', '#00CEC9', '#FDCB6E', '#D63031'];
 const getAvatarColor = (n) => { if (!n) return AVATAR_COLORS[0]; let h = 0; for (let i = 0; i < n.length; i++) h = n.charCodeAt(i) + ((h << 5) - h); return AVATAR_COLORS[Math.abs(h) % AVATAR_COLORS.length]; };
 const showToast = (m) => { Platform.OS === 'android' ? ToastAndroid.show(m, ToastAndroid.SHORT) : Alert.alert('', m); };
@@ -148,6 +149,7 @@ export default function GroupInfo({ navigation, route }) {
 
   const routeItem = route.params?.item;
   const groupId = route.params?.groupId || routeItem?.groupId || routeItem?.group?._id || routeItem?.chatId || routeItem?._id;
+  const { summary: autoDownloadSummary } = useChatAutoDownloadRule(groupId);
 
   useEffect(() => {
     Animated.timing(fadeAnim, { toValue: 1, duration: 250, useNativeDriver: true }).start();
@@ -717,6 +719,28 @@ export default function GroupInfo({ navigation, route }) {
             </View>
           </View>
         </View>
+
+        {/* ═══ MEDIA AUTO-DOWNLOAD (Step 20: this group's own rule) ═══ */}
+        {groupId ? (
+          <View style={[styles.gCard, { backgroundColor: cardBg }]}>
+            <TouchableOpacity
+              onPress={() => navigation.navigate('ChatAutoDownload', { chatId: String(groupId), title: groupName })}
+              activeOpacity={0.6}
+              accessibilityRole="button"
+              accessibilityLabel="Media auto-download"
+              style={styles.actionRow}
+            >
+              <View style={[styles.actionIcon, { backgroundColor: theme.colors.themeColor + '14' }]}>
+                <Ionicons name="download-outline" size={20} color={theme.colors.themeColor} />
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text style={[styles.actionLabel, { flex: 0, color: theme.colors.primaryTextColor }]}>Media auto-download</Text>
+                <Text style={[styles.detailLabel, { color: theme.colors.placeHolderTextColor }]} numberOfLines={1}>{autoDownloadSummary}</Text>
+              </View>
+              <Ionicons name="chevron-forward" size={16} color={theme.colors.placeHolderTextColor} />
+            </TouchableOpacity>
+          </View>
+        ) : null}
 
         {/* ═══ MEMBERS SECTION ═══ */}
         <Text style={[styles.gSectionLabel, { color: theme.colors.placeHolderTextColor }]}>

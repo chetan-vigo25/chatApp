@@ -7,6 +7,7 @@ import { upsertWithRetry } from '../utils/catchupChunks';
 import { createEarlyReceiptBuffer, statusAtAck, watermarkTickDecision } from '../utils/receiptStatus';
 import { shouldApplyEdit } from '../utils/messageEditPolicy';
 import { normaliseUnavailableReason, pickMediaAvailability } from '../utils/mediaRef';
+import { removeChatAutoDownloadRule } from './chatAutoDownloadRules';
 
 // T-A-01: delivered/seen receipts that arrive before the temp->server id swap
 // match no row. Remembered here (60 s, bounded) by every id they name and
@@ -1020,6 +1021,8 @@ const rowToMsg = (row) => {
     statusPreview: pp?.statusPreview || null,
     // Business-API template layout (header/body/footer) — payload-only.
     templateParts: pp?.templateParts || null,
+    // Download-ticks marker (see the payload writer).
+    downloadGate: pp?.downloadGate === true,
     // View Once — metadata only (never a local media copy)
     isViewOnce: Boolean(pp?.isViewOnce),
     viewOnce: pp?.viewOnce || null,
@@ -1700,6 +1703,10 @@ const _runInsert = async (db, msg, _retried = false) => {
   // (payload.wasScheduled + scheduleTimeLabel, written by clearScheduleData).
   // The server copy carries neither, so a sync re-upsert used to drop it.
   let existingSchedInPayload = null;
+  // Server "blue tick only after download" marker. Sticky: a later partial
+  // upsert (a tick) never clears it. Payload-only, no column.
+  let existingDownloadGate = false;
+  const incomingDownloadGate = msg.downloadGate === true || msg.payload?.downloadGate === true;
   // Business-API template layout (header/body/footer). Top-level on the wire,
   // payload-only here; carried forward like statusPreview.
   const incomingTemplate = (msg.templateParts && typeof msg.templateParts === 'object')
@@ -1727,6 +1734,7 @@ const _runInsert = async (db, msg, _retried = false) => {
         if (Array.isArray(ep?.mentions) && ep.mentions.length) existingMentionsInPayload = ep.mentions;
         if (isCallRow) existingCallInPayload = pickCallFields(ep, null);
         if (ep?.templateParts && typeof ep.templateParts === 'object') existingTemplateInPayload = ep.templateParts;
+        if (ep?.downloadGate === true) existingDownloadGate = true;
         if (ep?.wasScheduled) existingSchedInPayload = { wasScheduled: true, ...(ep.scheduleTimeLabel ? { scheduleTimeLabel: ep.scheduleTimeLabel } : {}) };
       }
     } catch {}
@@ -1833,6 +1841,7 @@ const _runInsert = async (db, msg, _retried = false) => {
     // Call log — incoming details win, else carry forward (a tick upsert must
     // not strip the duration off the bubble).
     ...(incomingCall || existingCallInPayload || {}),
+    ...((incomingDownloadGate || existingDownloadGate) ? { downloadGate: true } : {}),
     ...((incomingCall && existingCallInPayload && !incomingCall.durationSec
       && existingCallInPayload.durationSec && incomingCall.outcome === existingCallInPayload.outcome)
       ? { durationSec: existingCallInPayload.durationSec } : {}),
@@ -4354,6 +4363,8 @@ const deleteChatRow = async (chatId) => {
     const db = await getDB();
     await db.runAsync(`DELETE FROM chats WHERE chat_id = $id`, { $id: chatId });
   });
+  // A deleted chat forgets its media auto-download rule (Step 20).
+  removeChatAutoDownloadRule(chatId).catch(() => {});
 };
 
 const getChatCount = async () => {

@@ -4,10 +4,12 @@
 // Native. Nothing here touches SQLite, Redux or the socket.
 //
 // Product rule: the sender can edit a text message only until the recipient
-// has READ it. The server is the final authority; everything here is derived
+// has READ it. There is NO time limit (Step 16, 2026-12-28: the old 15-minute
+// client window was removed; the server allows edits at any time). The server is the final authority; everything here is derived
 // from the STORED row so the UI never keeps a separate "canEdit" state.
 
-const EDIT_WINDOW_MS = 15 * 60 * 1000; // client UX hint only
+// No time window any more. Kept as Infinity so old imports keep working.
+const EDIT_WINDOW_MS = Infinity;
 const MAX_EDIT_TEXT_LENGTH = 10000;
 
 const READ_STATUSES = new Set(['seen', 'read']);
@@ -31,7 +33,8 @@ const REASON = {
 
 const MSG_ALREADY_READ = "Message already read — can't edit";
 const MSG_NOT_EDITABLE = "This message can't be edited";
-const MSG_EXPIRED = 'You can only edit within 15 minutes';
+// Only shown if an (older) server still answers EDIT_TIMEOUT.
+const MSG_EXPIRED = "This message can't be edited anymore";
 const MSG_OFFLINE = 'Not connected. Please try again.';
 
 const lc = (v) => String(v == null ? '' : v).toLowerCase();
@@ -68,7 +71,7 @@ const hasBeenRead = (msg, myUserId) => {
 
 // Returns null when editable, else a REASON string.
 const getEditBlockReason = (msg, opts = {}) => {
-  const { chat = null, now = Date.now(), myUserId = null } = opts;
+  const { chat = null, myUserId = null } = opts;
   if (!msg) return REASON.MISSING;
   const isOwn = typeof opts.isOwn === 'boolean'
     ? opts.isOwn
@@ -81,8 +84,7 @@ const getEditBlockReason = (msg, opts = {}) => {
   if (isBroadcastChat(chat)) return REASON.BROADCAST;
   if (hasBeenRead(msg, myUserId)) return REASON.READ;
   if (NOT_SETTLED.has(lc(msg.status))) return REASON.NOT_SETTLED;
-  const created = toMs(msg.createdAt != null ? msg.createdAt : msg.timestamp);
-  if (Number.isFinite(created) && created > 0 && now - created > EDIT_WINDOW_MS) return REASON.EXPIRED;
+  // No age check: a message can be edited at any time until it is read.
   return REASON.NONE;
 };
 
@@ -105,7 +107,7 @@ const blockReasonMessage = (reason) => {
 // row, should the composer exit, and with what message?
 const editExitDecision = (liveMsg, opts = {}) => {
   const reason = getEditBlockReason(liveMsg, opts);
-  // The 15-minute hint must not yank the composer from under someone typing.
+  // EXPIRED is no longer produced locally; kept so it never yanks the composer.
   if (reason === null || reason === REASON.EXPIRED || reason === REASON.MISSING) {
     return { exit: false, message: null };
   }

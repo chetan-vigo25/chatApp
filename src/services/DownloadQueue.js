@@ -2,6 +2,8 @@ import * as FileSystem from 'expo-file-system/legacy';
 import NetInfo from '@react-native-community/netinfo';
 import mediaService, { isDownloadPausedError, isDownloadCancelledError, isMediaUnavailableError } from './MediaService';
 import localStorageService from './LocalStorageService';
+import { reportMediaDownloaded } from './mediaDownloadReport';
+import { rememberUserCancelled, forgetUserCancelled } from '../utils/autoDownloadGate';
 
 // True when the file a 'completed' row points at is still on disk (checks the
 // queue row's path and the media record's path, re-based for the iOS
@@ -79,6 +81,21 @@ class DownloadQueue {
   async add(item) {
     if (!item?.mediaId) return;
     const mediaId = String(item.mediaId);
+    // auto: true = queued by auto-download (Step 17). Anything else is a tap:
+    // an earlier cancel no longer applies, and a queued automatic copy of this
+    // file now belongs to the user.
+    const isAuto = item.auto === true;
+    if (!isAuto) {
+      forgetUserCancelled(mediaId).catch(() => {});
+      this.queue.forEach((entry) => {
+        if (String(entry?.mediaId) === mediaId && entry.auto) entry.auto = false;
+      });
+      const runningItem = this.running.get(mediaId);
+      if (runningItem && typeof runningItem === 'object') runningItem.auto = false;
+      localStorageService.getDownloadQueueItem(mediaId)
+        .then((row) => (row?.auto ? localStorageService.updateDownloadQueue(mediaId, { auto: false }) : null))
+        .catch(() => {});
+    }
 
     const alreadyQueued = this.queue.some((entry) => String(entry?.mediaId) === mediaId);
     const running = this.running.has(mediaId);
@@ -102,9 +119,10 @@ class DownloadQueue {
       groupId: item.groupId || null,
       fileSize: Number(item.fileSize || 0) || null,
       contentHash: item.contentHash || null,
+      auto: isAuto,
     });
 
-    this.queue.push({ ...item, mediaId });
+    this.queue.push({ ...item, mediaId, auto: isAuto });
     this._emit({ type: 'queued', mediaId });
     this._drain();
   }
@@ -121,6 +139,7 @@ class DownloadQueue {
       groupId: item.groupId || null,
       fileSize: Number(item.fileSize || 0) || null,
       contentHash: item.contentHash || null,
+      auto: item.auto === true,
       retries: freshRetries ? 0 : Number(item.retries || 0),
     }));
 
@@ -155,7 +174,7 @@ class DownloadQueue {
       this._drain();
       return;
     }
-    this.running.set(mediaId, true);
+    this.running.set(mediaId, item); // the item, so the network watcher can re-check auto tiles
     this._emit({ type: 'start', mediaId });
 
     try {
@@ -197,6 +216,14 @@ class DownloadQueue {
       await localStorageService.updateDownloadQueue(mediaId, { status: 'completed', progress: 100, localPath });
       this._parkedRound = 0; // the link works again — a later blip gets the full schedule
       this._emit({ type: 'complete', mediaId, localPath });
+      // Album files are the only thing this queue downloads. The sender's tick
+      // turns blue only after EVERY file was reported, one by one with its
+      // mediaId (APP_HANDOFF_MEDIA_DOWNLOAD_TICKS §1). Before this, an album
+      // download reported nothing at all.
+      const reportChatId = item.groupId || item.chatId;
+      if (item.messageId && reportChatId && String(item.messageId) !== mediaId) {
+        reportMediaDownloaded({ messageId: item.messageId, chatId: reportChatId, mediaId }).catch(() => {});
+      }
     } catch (error) {
       // Intentional pause/cancel — the queue row is already in its terminal
       // 'paused'/'cancelled' state (MediaService wrote it); never retry.
@@ -211,6 +238,20 @@ class DownloadQueue {
 
       const current = await localStorageService.getDownloadQueueItem(mediaId);
       const retries = Number(current?.retries || item?.retries || 0);
+
+      // Automatic download that failed for any reason other than being
+      // offline or the server refusing for good: stay silent, no retry loop,
+      // no "failed" tile. The row is dropped so the tile shows its normal
+      // tap-to-download button. (Offline parks as 'pending' below and resumes
+      // by itself; 'unavailable' is server truth and still shown.)
+      const autoItem = item?.auto === true || current?.auto === true;
+      const offlineLikeAuto = /network|internet|host|unreachable|conn(ect|ection)|timed? ?out|ENOTFOUND|ECONNREFUSED|ERR_NETWORK/i
+        .test(String(error?.message || ''));
+      if (autoItem && !offlineLikeAuto && !isMediaUnavailableError(error)) {
+        await localStorageService.removeFromDownloadQueue(mediaId).catch(() => {});
+        this._emit({ type: 'cancelled', mediaId, auto: true });
+        return; // finally still runs (running cleanup + drain)
+      }
 
       // Connectivity failure: don't burn the retry budget on immediate
       // re-attempts while the device is offline (they fail in ms). Park the
@@ -265,6 +306,20 @@ class DownloadQueue {
     }
   }
 
+  // Automatic tiles that are queued or downloading now (Step 19 network watcher).
+  getAutoItems() {
+    const out = [];
+    const seen = new Set();
+    this.running.forEach((item, mediaId) => {
+      if (item && typeof item === 'object' && item.auto === true) { out.push({ ...item, mediaId }); seen.add(mediaId); }
+    });
+    this.queue.forEach((item) => {
+      const id = String(item?.mediaId || '');
+      if (item?.auto === true && id && !seen.has(id)) out.push({ ...item, mediaId: id });
+    });
+    return out;
+  }
+
   // Pause a queued or in-flight download. In-flight tasks persist resumeData
   // (MediaService) so resume() continues from the partial bytes.
   async pause(mediaId) {
@@ -291,6 +346,8 @@ class DownloadQueue {
 
   cancel(mediaId) {
     const key = String(mediaId);
+    // Only the user cancels: auto-download must never bring this file back.
+    rememberUserCancelled(key).catch(() => {});
     this.queue = this.queue.filter((item) => String(item.mediaId) !== key);
     // Deletes partial bytes + paused snapshot and marks the row 'cancelled'.
     Promise.resolve(mediaService.cancelDownload(key)).catch(() => {});

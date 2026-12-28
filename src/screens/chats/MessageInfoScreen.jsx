@@ -54,6 +54,11 @@ const formatReceiptTime = (ts) => {
 
 const Tick = ({ status, size = 16, isDarkMode }) => {
   const gray = isDarkMode ? GRAY_DARK : GRAY_LIGHT;
+  // Download-ticks sections (APP_HANDOFF_MEDIA_DOWNLOAD_TICKS §3).
+  if (status === 'downloaded') return <Ionicons name="arrow-down-circle" size={size} color={READ_BLUE} />;
+  if (status === 'not-downloaded') return <Ionicons name="arrow-down-circle-outline" size={size} color={gray} />;
+  if (status === 'opened') return <Ionicons name="eye" size={size} color={READ_BLUE} />;
+  if (status === 'not-opened') return <Ionicons name="eye-outline" size={size} color={gray} />;
   if (status === 'read' || status === 'seen') {
     return <Ionicons name="checkmark-done" size={size} color={READ_BLUE} />;
   }
@@ -126,7 +131,7 @@ const mergeIdentity = (who, local) => {
   };
 };
 
-const ReceiptRow = ({ entry, timestamp, palette, resolveName, identityById }) => {
+const ReceiptRow = ({ entry, timestamp, subtitle = null, palette, resolveName, identityById }) => {
   const parsed = normalizeReceipt(entry);
   const who = mergeIdentity(parsed, identityById?.[String(parsed.userId)] || null);
   const resolve = resolveName || resolveCanonicalName;
@@ -164,7 +169,7 @@ const ReceiptRow = ({ entry, timestamp, palette, resolveName, identityById }) =>
           {fullName}
         </Text>
         <Text style={[styles.rowTime, { color: palette.subtleText }]}>
-          {formatReceiptTime(timestamp)}
+          {subtitle || formatReceiptTime(timestamp)}
         </Text>
       </View>
     </View>
@@ -305,6 +310,9 @@ export default function MessageInfoScreen() {
       'message:read',
       'message:delivered',
       'message:read:bulk:ack',
+      // Someone downloaded / opened the file (download ticks).
+      'message:media:downloaded',
+      'viewonce:opened',
     ];
     EVENTS.forEach((ev) => socket.on(ev, onReceipt));
     return () => {
@@ -319,6 +327,14 @@ export default function MessageInfoScreen() {
   const isGroup = info?.chatType === 'group';
   const readers = useMemo(() => info?.readBy || [], [info]);
   const delivered = useMemo(() => info?.deliveredTo || [], [info]);
+  // `downloads` is null for text and for rows sent before the rule (show
+  // nothing extra). For a file, readBy no longer lists someone who opened the
+  // chat without downloading — they are in notDownloadedBy, so this screen and
+  // the tick always agree.
+  const downloads = info?.downloads && typeof info.downloads === 'object' ? info.downloads : null;
+  const downloadedBy = useMemo(() => (Array.isArray(downloads?.downloadedBy) ? downloads.downloadedBy : []), [downloads]);
+  const notDownloadedBy = useMemo(() => (Array.isArray(downloads?.notDownloadedBy) ? downloads.notDownloadedBy : []), [downloads]);
+  const isViewOnceInfo = Boolean(info?.isViewOnce);
 
   const previewSource = info?.preview || message || null;
   const previewText = previewLabelFor(previewSource);
@@ -341,6 +357,37 @@ export default function MessageInfoScreen() {
         data.push({ kind: 'row', key: `r-${userId || i}-${timestamp || ''}`, entry: r, timestamp });
       });
     }
+    if (downloads) {
+      const doneLabel = isViewOnceInfo ? 'Opened' : 'Downloaded';
+      const pendingLabel = isViewOnceInfo ? 'Not opened yet' : 'Not downloaded yet';
+      data.push({
+        kind: 'section', key: 'sec-downloaded', status: isViewOnceInfo ? 'opened' : 'downloaded',
+        label: isGroup ? `${doneLabel} by` : doneLabel,
+        count: isGroup ? downloadedBy.length : undefined,
+      });
+      if (downloadedBy.length === 0) {
+        // Group: the "not yet" section below already names everyone.
+        if (!(isGroup && notDownloadedBy.length > 0)) {
+          data.push({ kind: 'empty', key: 'empty-downloaded', label: pendingLabel });
+        }
+      } else {
+        downloadedBy.forEach((r, i) => {
+          const { userId, timestamp } = normalizeReceipt(r);
+          data.push({ kind: 'row', key: `dl-${userId || i}-${timestamp || ''}`, entry: r, timestamp });
+        });
+      }
+      // Group: who is still missing it. 1:1 already said it above.
+      if (isGroup && notDownloadedBy.length > 0) {
+        data.push({
+          kind: 'section', key: 'sec-not-downloaded', status: isViewOnceInfo ? 'not-opened' : 'not-downloaded',
+          label: pendingLabel, count: notDownloadedBy.length,
+        });
+        notDownloadedBy.forEach((r, i) => {
+          const { userId } = normalizeReceipt(r);
+          data.push({ kind: 'row', key: `ndl-${userId || i}`, entry: r, timestamp: null, subtitle: pendingLabel });
+        });
+      }
+    }
     data.push({
       kind: 'section', key: 'sec-delivered', status: 'delivered',
       label: isGroup ? 'Delivered to' : 'Delivered',
@@ -355,7 +402,7 @@ export default function MessageInfoScreen() {
       });
     }
     return data;
-  }, [isGroup, readers, delivered]);
+  }, [isGroup, readers, delivered, downloads, downloadedBy, notDownloadedBy, isViewOnceInfo]);
 
   const renderItem = useCallback(({ item }) => {
     if (item.kind === 'preview') {
@@ -396,6 +443,7 @@ export default function MessageInfoScreen() {
       <ReceiptRow
         entry={item.entry}
         timestamp={item.timestamp}
+        subtitle={item.subtitle || null}
         palette={palette}
         resolveName={resolveName}
         identityById={identityById}

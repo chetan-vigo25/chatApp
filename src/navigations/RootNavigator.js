@@ -63,6 +63,8 @@ import CallDetailScreen from "../screens/calls/CallDetailScreen";
 import NewCallScreen from "../screens/calls/NewCallScreen";
 import ShareInboxScreen from "../screens/chats/ShareInboxScreen";
 import ChooseLanguage from "../screens/profiles/ChooseLanguage";
+import StorageDataSettings from "../screens/profiles/StorageDataSettings";
+import ChatAutoDownload from "../screens/profiles/ChatAutoDownload";
 import ShareIntentGate from "../share/ShareIntentGate";
 
 import BottomTabNavigator from "./BottomTabNavigator";
@@ -184,6 +186,8 @@ export default function RootNavigator() {
           <Stack.Screen name="ChatColorTheme" component={ChatColorTheme} />
           <Stack.Screen name="ChatPrivacy" component={ChatPrivacy} />
           <Stack.Screen name="ChooseLanguage" component={ChooseLanguage} />
+          <Stack.Screen name="StorageDataSettings" component={StorageDataSettings} />
+          <Stack.Screen name="ChatAutoDownload" component={ChatAutoDownload} />
           <Stack.Screen name="PrivacyAccount" component={PrivacyAccount} />
           <Stack.Screen name="BlockedContacts" component={BlockedContacts} />
           <Stack.Screen name="DeleteAccount" component={DeleteAccount} />

@@ -35,6 +35,7 @@ import { avatarNameSource, getAvatarColor, getAvatarInitial, shouldShowAvatarIni
 import { isBusinessChat, isBusinessPeerInChats, looksLikeBusinessSender, BUSINESS_SUBTITLE } from "../../utils/businessChat";
 import BusinessDetailsCard from "../../components/BusinessDetailsCard";
 import AppImage from '../../components/AppImage';
+import useChatAutoDownloadRule from "../../hooks/useChatAutoDownloadRule";
 
 const { width } = Dimensions.get('window');
 const HERO_HEIGHT = Math.min(width, 430);
@@ -104,6 +105,7 @@ export default function UserB({ navigation, route }) {
 
   // Get mute state
   const chatItem = (chatList || []).find(c => (c?.chatId || c?._id) === chatId) || routeItem || {};
+  const { summary: autoDownloadSummary } = useChatAutoDownloadRule(chatId);
   const isMuted = chatItem?.isMuted || false;
 
   // Local device-saved contact (from SQLite). When present, its name/phone wins.
@@ -811,6 +813,23 @@ export default function UserB({ navigation, route }) {
                 ios_backgroundColor={isDarkMode ? '#3A4A54' : '#D1D7DB'}
               />
             </View>
+            {/* Step 20: this chat's own media auto-download rule */}
+            <TouchableOpacity
+              activeOpacity={0.6}
+              accessibilityRole="button"
+              accessibilityLabel="Media auto-download"
+              onPress={() => navigation.navigate('ChatAutoDownload', { chatId, title: displayName || "" })}
+              style={[styles.card_row, { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: dividerClr }]}
+            >
+              <View style={[styles.rowIconWrap, { backgroundColor: themeColor + '18' }]}>
+                <Ionicons name="download-outline" size={19} color={themeColor} />
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text style={[styles.rowValue, { color: primaryText }]}>Media auto-download</Text>
+                <Text style={[styles.fieldLabel, { color: subText }]} numberOfLines={1}>{autoDownloadSummary}</Text>
+              </View>
+              <Ionicons name="chevron-forward" size={16} color={subText} />
+            </TouchableOpacity>
           </View>
         ) : null}
 

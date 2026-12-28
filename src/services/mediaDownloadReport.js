@@ -41,11 +41,16 @@ const sameId = (a, b) => {
   return Boolean(l && r && l === r);
 };
 
-export const buildDownloadEventKey = (chatId, messageId) => {
+// One key per file: an album reports each item separately (with its
+// mediaId) and the server turns the tick blue after the last one.
+export const buildDownloadEventKey = (chatId, messageId, mediaId = null) => {
   const c = normalizeId(chatId);
   const m = normalizeId(messageId);
-  return c && m ? `${c}:${m}:downloaded` : null;
+  const f = normalizeId(mediaId);
+  if (!c || !m) return null;
+  return f ? `${c}:${m}:${f}:downloaded` : `${c}:${m}:downloaded`;
 };
+const keyOfItem = (i) => buildDownloadEventKey(i?.chatId, i?.messageId, i?.mediaId);
 
 let queue = [];
 let loadedFor;            // userId whose queue is in memory (undefined = never loaded)
@@ -55,6 +60,26 @@ const processed = new Set(); // event keys already reported (or queued) this ses
 const dropChecks = new Set(); // (item) => true to drop an item (e.g. message deleted)
 
 const storageKey = (uid) => `${QUEUE_KEY_PREFIX}_${uid || 'anon'}`;
+// Reports the server ACKed, kept across restarts so a file already on the
+// phone (downloadGate rows, album tiles re-mounting) is not reported again
+// every session. Bounded; oldest keys fall off.
+const SENT_KEY_PREFIX = 'media_status_reported_keys';
+const SENT_MAX = 3000;
+const sentKey = (uid) => `${SENT_KEY_PREFIX}_${uid || 'anon'}`;
+let sentKeys = [];
+const sentSet = new Set();
+const rememberSent = (key) => {
+  if (!key || sentSet.has(key)) return;
+  sentSet.add(key);
+  sentKeys.push(key);
+  if (sentKeys.length > SENT_MAX) {
+    const drop = sentKeys.splice(0, sentKeys.length - SENT_MAX);
+    drop.forEach((k) => sentSet.delete(k));
+  }
+};
+const persistSent = async () => {
+  try { await AsyncStorage.setItem(sentKey(loadedFor), JSON.stringify(sentKeys)); } catch { /* best-effort */ }
+};
 
 const ensureLoaded = async () => {
   const uid = getCurrentUserId() || null;
@@ -70,9 +95,19 @@ const ensureLoaded = async () => {
       console.error('[mediaDownloadReport] load error', error?.message);
     }
     if (loadedFor !== undefined && loadedFor !== uid) processed.clear(); // account switch
+    let sent = [];
+    try {
+      const rawSent = await AsyncStorage.getItem(sentKey(uid));
+      const parsedSent = rawSent ? JSON.parse(rawSent) : [];
+      sent = Array.isArray(parsedSent) ? parsedSent.filter((k) => typeof k === 'string') : [];
+    } catch { /* fresh list */ }
+    sentKeys = [];
+    sentSet.clear();
+    sent.slice(-SENT_MAX).forEach(rememberSent);
+    sentKeys.forEach((k) => processed.add(k));
     queue = next;
     queue.forEach((item) => {
-      const key = buildDownloadEventKey(item?.chatId, item?.messageId);
+      const key = keyOfItem(item);
       if (key && item?.isMediaDownloaded === true) processed.add(key);
     });
     loadedFor = uid;
@@ -147,12 +182,14 @@ export const flushMediaDownloadReports = async () => {
   inFlight = true;
   try {
     const now = Date.now();
+    let sentDirty = false;
     const pending = [...queue];
     const nextQueue = [];
     for (const item of pending) {
       const messageId = normalizeId(item?.messageId);
       const chatId = normalizeId(item?.chatId);
-      const key = buildDownloadEventKey(chatId, messageId);
+      const mediaId = normalizeId(item?.mediaId);
+      const key = buildDownloadEventKey(chatId, messageId, mediaId);
       if (!messageId || !chatId) continue;
       if (shouldDrop({ ...item, messageId, chatId })) {
         if (key) processed.delete(key);
@@ -163,9 +200,12 @@ export const flushMediaDownloadReports = async () => {
         continue;
       }
       try {
-        await emitOnce({ messageId, chatId, deviceId: item?.deviceId, isMediaDownloaded: true });
-        if (key) processed.add(key);
-        console.log('[mediaDownloadReport] reported', messageId);
+        await emitOnce({
+          messageId, chatId, deviceId: item?.deviceId, isMediaDownloaded: true,
+          ...(mediaId ? { mediaId } : {}),
+        });
+        if (key) { processed.add(key); rememberSent(key); sentDirty = true; }
+        console.log('[mediaDownloadReport] reported', messageId, mediaId ? `item ${mediaId}` : '');
       } catch (error) {
         const attempts = Math.min(Number(item?.attempts || 0) + 1, MAX_RETRIES);
         const delay = BASE_RETRY_DELAY_MS * Math.pow(2, Math.max(0, attempts - 1));
@@ -179,17 +219,19 @@ export const flushMediaDownloadReports = async () => {
       }
     }
     // Items enqueued while this flush was running are kept.
-    const sentOrHandled = new Set(pending.map((i) => buildDownloadEventKey(i?.chatId, i?.messageId)));
-    const addedMeanwhile = queue.filter((i) => !sentOrHandled.has(buildDownloadEventKey(i?.chatId, i?.messageId)));
+    const sentOrHandled = new Set(pending.map(keyOfItem));
+    const addedMeanwhile = queue.filter((i) => !sentOrHandled.has(keyOfItem(i)));
     queue = [...nextQueue, ...addedMeanwhile];
     await persist();
+    if (sentDirty) await persistSent();
   } finally {
     inFlight = false;
   }
 };
 
 const upsertItem = (patch) => {
-  const idx = queue.findIndex((i) => sameId(i?.messageId, patch.messageId) && sameId(i?.chatId, patch.chatId));
+  const k = keyOfItem(patch);
+  const idx = queue.findIndex((i) => keyOfItem(i) === k);
   if (idx >= 0) {
     queue[idx] = { ...queue[idx], ...patch };
     return true;
@@ -197,16 +239,21 @@ const upsertItem = (patch) => {
   return false;
 };
 
-/** Report one downloaded media message (deduped per chat+message per session). */
-export const reportMediaDownloaded = async ({ messageId, chatId, deviceId, isMediaDownloaded = true } = {}) => {
+/**
+ * Report one downloaded media message — or, with `mediaId`, one file of an
+ * album. Deduped per chat+message(+file) across restarts once the server acked.
+ */
+export const reportMediaDownloaded = async ({ messageId, chatId, mediaId = null, deviceId, isMediaDownloaded = true } = {}) => {
   const mid = normalizeId(messageId);
   const cid = normalizeId(chatId);
+  const fid = normalizeId(mediaId);
   if (!mid || !cid || !isMediaDownloaded) return;
-  const key = buildDownloadEventKey(cid, mid);
+  const key = buildDownloadEventKey(cid, mid, fid);
   await ensureLoaded();
   const item = {
     messageId: mid,
     chatId: cid,
+    ...(fid ? { mediaId: fid } : {}),
     deviceId: deviceId || (await readDeviceId()),
     isMediaDownloaded: true,
     attempts: 0,
@@ -251,8 +298,8 @@ export const retryAllMediaDownloadReports = async () => {
   await flushMediaDownloadReports();
 };
 
-export const isMediaDownloadReported = (chatId, messageId) => {
-  const key = buildDownloadEventKey(chatId, messageId);
+export const isMediaDownloadReported = (chatId, messageId, mediaId = null) => {
+  const key = buildDownloadEventKey(chatId, messageId, mediaId);
   return Boolean(key && processed.has(key));
 };
 

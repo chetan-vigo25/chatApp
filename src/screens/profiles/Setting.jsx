@@ -139,6 +139,12 @@ export default function Setting({ navigation }) {
           ignoreSubtitle: true,
           onPress: () => navigation.navigate('ChooseLanguage'),
         },
+        {
+          icon: 'download-outline',
+          label: 'Storage and data',
+          subtitle: 'Media auto-download',
+          onPress: () => navigation.navigate('StorageDataSettings'),
+        },
       ],
     },
     // OEM skins (MIUI, FuntouchOS, …) block a killed/rebooted app from waking on

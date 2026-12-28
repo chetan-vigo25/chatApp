@@ -83,7 +83,7 @@ import {
   hydratePausedUploads,
 } from '../services/uploadPauseRegistry';
 import DownloadQueue from '../services/DownloadQueue';
-import autoDownloadSettings, { AUTO_DOWNLOAD_ENABLED } from '../services/autoDownloadSettings';
+import { autoDownloadMessage } from '../services/autoDownloadRunner';
 import { compressImage } from '../utils/mediaCompressor';
 import { generateThumbnail, generateLocalVideoThumbnail } from '../utils/thumbnailGenerator';
 import { computeFileSha256, MAX_HASH_BYTES } from '../utils/fileHash';
@@ -3029,6 +3029,9 @@ export default function useChatLogic({ navigation, route }) {
       tempId: originalTempId || serverId,
       isViewOnce: resolvedIsViewOnce,
       viewOnce: resolvedViewOnce,
+      // Server's "blue only after download" marker (rows since 2026-12-23).
+      // Lets a file that is ALREADY on the phone report once (download ticks).
+      ...((apiMsg?.downloadGate === true || apiMsg?.payload?.downloadGate === true) ? { downloadGate: true } : {}),
       // Cross-transport idempotency key — lets the SQLite upsert reconcile
       // this row against one stored under a different id form (uuid vs _id)
       // or against the optimistic outbox row.
@@ -5162,6 +5165,55 @@ export default function useChatLogic({ navigation, route }) {
     });
   }, []);
 
+  // A received file that is ALREADY on this phone (a forward, a download whose
+  // report was lost, an album tile fetched by another path) on a server row
+  // marked `downloadGate` — the sender's tick waits for a report that would
+  // otherwise never come (APP_HANDOFF_MEDIA_DOWNLOAD_TICKS §2). Report once;
+  // reportMediaDownloaded dedupes across restarts, `gateChecked` keeps this
+  // effect from re-reading the album records on every render.
+  const gateChecked = useRef(new Set());
+  useEffect(() => {
+    const me = currentUserIdRef.current;
+    if (!me || !Array.isArray(allMessages) || allMessages.length === 0) return;
+    const candidates = allMessages.slice(0, 80).filter((m) => m?.downloadGate === true
+      && !sameId(m?.senderId, me)
+      && !m?.isDeleted
+      && !(m?.isViewOnce || m?.payload?.isViewOnce)
+      && isMediaMessageType(String(m?.type || m?.messageType || '').toLowerCase()));
+    candidates.forEach((m) => {
+      const messageId = normalizeId(m?.serverMessageId || m?.id);
+      const chatId = normalizeId(m?.chatId || m?.groupId || chatIdRef.current);
+      if (!messageId || !chatId) return;
+      const items = Array.isArray(m?.mediaItems) && m.mediaItems.length
+        ? m.mediaItems
+        : (Array.isArray(m?.payload?.mediaItems) ? m.payload.mediaItems : null);
+      if (items && items.length) {
+        items.forEach((it) => {
+          const raw = it?.mediaId;
+          const fid = normalizeId(raw && typeof raw === 'object' ? (raw.$oid || raw._id || raw.id) : raw);
+          if (!fid) return;
+          const k = `${chatId}:${messageId}:${fid}`;
+          if (gateChecked.current.has(k)) return;
+          gateChecked.current.add(k);
+          if (isMediaDownloadReported(chatId, messageId, fid)) return;
+          localStorageService.getMediaFile(fid).then((rec) => {
+            if (rec?.localPath) reportMediaDownloaded({ messageId, chatId, mediaId: fid }).catch(() => {});
+          }).catch(() => {});
+        });
+        return;
+      }
+      const k = `${chatId}:${messageId}`;
+      if (gateChecked.current.has(k)) return;
+      const mid = normalizeId(m?.mediaId);
+      const local = Boolean(m?.isMediaDownloaded || m?.payload?.isMediaDownloaded
+        || (mid && downloadedMedia?.[mid]));
+      if (!local) return; // re-checked when the row/download state changes
+      gateChecked.current.add(k);
+      if (isMediaDownloadReported(chatId, messageId)) return;
+      reportMediaDownloaded({ messageId, chatId }).catch(() => {});
+    });
+  }, [allMessages, downloadedMedia]); // eslint-disable-line react-hooks/exhaustive-deps
+
   const retryMediaStatusUpdate = useCallback(async ({ messageId, chatId: targetChatId }) => {
     const deviceId = await getOrCreateDeviceId();
     await retryMediaDownloadReport({ messageId, chatId: targetChatId || chatIdRef.current, deviceId });
@@ -6032,6 +6084,18 @@ export default function useChatLogic({ navigation, route }) {
       const isMediaDownloaded = Boolean(source?.isMediaDownloaded);
 
       if (!updatedMessageId || !sameId(sourceChatId, currentChatId)) {
+        return;
+      }
+      // `message:media:downloaded` tells the SENDER that someone else (userId)
+      // downloaded a file I sent. It says nothing about the file on THIS phone
+      // and carries no isMediaDownloaded — applying it wrote `false` onto my
+      // own message. Never touch the row; the tick comes from the read events,
+      // and an open Message info screen refreshes on its own.
+      const actorId = normalizeId(source?.userId || source?.downloadedBy);
+      if (actorId && !sameId(actorId, currentUserIdRef.current)) {
+        return;
+      }
+      if (source?.isMediaDownloaded === undefined && !source?.localUri && !source?.path) {
         return;
       }
 
@@ -8194,57 +8258,12 @@ export default function useChatLogic({ navigation, route }) {
   // bubble's download state updates live. Fire-and-forget — a failure just
   // leaves the manual tap-to-download affordance in place.
   const maybeAutoDownloadIncomingMedia = useCallback((message) => {
-    (async () => {
-      // HARD GATE: auto-download is disabled — downloads start ONLY from an
-      // explicit user tap. (Belt over the shouldAutoDownload master switch so
-      // no DownloadQueue.add / manager.download can fire from this auto path.)
-      if (!AUTO_DOWNLOAD_ENABLED) return;
-      const net = networkTypeRef.current;
-      if (!net || String(net).toLowerCase() === 'none') return;
-
-      const messageType = String(message?.type || message?.mediaType || message?.messageType || '').toLowerCase();
-
-      if (messageType === 'album' && Array.isArray(message?.mediaItems)) {
-        const parentMessageId = normalizeId(message?.serverMessageId || message?.messageId || message?.id) || null;
-        for (const item of message.mediaItems) {
-          const category = String(item?.fileCategory || 'file').toLowerCase();
-          const allowed = await autoDownloadSettings.shouldAutoDownload(net, category);
-          if (!allowed) continue;
-          const itemMediaId = normalizeId(item?.mediaId);
-          if (!itemMediaId) continue;
-          await DownloadQueue.add({
-            mediaId: itemMediaId,
-            chatId: normalizeId(message?.chatId) || chatIdRef.current,
-            messageType: category,
-            filename: item?.mediaMeta?.fileName || itemMediaId,
-            mediaUrl: item?.mediaUrl || null,
-            messageId: parentMessageId,
-            groupId: normalizeId(message?.groupId) || null,
-            fileSize: Number(item?.mediaMeta?.fileSize || 0) || null,
-            contentHash: item?.mediaMeta?.contentHash || null,
-          });
-        }
-        return;
-      }
-
-      if (!isMediaMessageType(messageType)) return;
-      const allowed = await autoDownloadSettings.shouldAutoDownload(net, messageType);
-      if (!allowed) return;
-
-      const identity = resolveMediaIdentity(message);
-      if (!identity?.mediaId || !identity?.mediaUrl) return;
-      const existing = mediaDownloadManager.getState(identity.mediaId);
-      if (existing && (
-        existing.status === MEDIA_DOWNLOAD_STATUS.DOWNLOADED ||
-        existing.status === MEDIA_DOWNLOAD_STATUS.DOWNLOADING ||
-        // User-paused downloads stay paused — auto-download must not resume them.
-        existing.status === MEDIA_DOWNLOAD_STATUS.PAUSED
-      )) return;
-
-      await mediaDownloadManager.download(message, {
-        chatId: normalizeId(message?.chatId) || chatIdRef.current,
-      });
-    })().catch(() => {});
+    // One shared path for single media and album tiles (services/autoDownloadRunner):
+    // settings + the never-automatic gate. Fire-and-forget, silent on failure.
+    autoDownloadMessage(message, {
+      myUserId: currentUserIdRef.current,
+      chatId: normalizeId(message?.chatId) || chatIdRef.current,
+    });
   }, []);
 
   const handleReceivedMessage = useCallback(async (msg) => {

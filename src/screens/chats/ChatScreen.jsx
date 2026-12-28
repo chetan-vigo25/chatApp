@@ -46,6 +46,9 @@ import { FontAwesome6, AntDesign, Ionicons, MaterialIcons, MaterialCommunityIcon
 import useChatLogic from "../../contexts/useChatLogic";
 import { isOutgoingMessage } from "../../utils/messageDirection";
 import { canEditMessage } from "../../utils/messageEditPolicy";
+import { autoDownloadMessage, isAutoDownloadCandidate } from "../../services/autoDownloadRunner";
+import { subscribeChatAutoDownloadRules } from "../../services/chatAutoDownloadRules";
+import NetInfo from "@react-native-community/netinfo";
 import { mentionsOf, inferMentionsFromText, splitTextOnMentions } from "../../utils/mentions";
 import { useSelector, useDispatch } from "react-redux";
 import { unblockUser } from "../../Redux/Reducer/Block/Block.reducer";
@@ -2516,6 +2519,47 @@ export default function ChatScreen({ navigation, route }) {
     replyTarget, startReply, cancelReply,
     toggleReaction, removeReaction, fetchReactionList,
   } = useChatLogic({ navigation, route });
+
+  // Step 19 — auto-download catch-up: media that arrived while the phone was
+  // offline (or before auto-download was switched on) is asked for again when
+  // its bubble comes on screen. Only VISIBLE bubbles, each once per screen
+  // visit; never the whole history. Settings + the never-automatic gate
+  // (gallery-deleted, paused, cancelled, view once…) decide inside the runner.
+  const autoAskedRef = useRef(new Set());
+  const autoCatchUpVisibleRef = useRef(null);
+  const lastVisibleItemsRef = useRef([]);
+  autoCatchUpVisibleRef.current = (items) => {
+    lastVisibleItemsRef.current = items || [];
+    (items || []).forEach((m) => {
+      if (!m || !isAutoDownloadCandidate(m)) return;
+      const key = getMessageKey(m);
+      if (!key || autoAskedRef.current.has(key)) return;
+      autoAskedRef.current.add(key);
+      if (isMediaGone(m)) return;
+      autoDownloadMessage(m, { myUserId: currentUserId, chatId: activeChatId || m?.chatId || null });
+    });
+  };
+  // Back online while this chat is open: ask the bubbles on screen once more
+  // (they were asked while offline, when nothing could start).
+  useEffect(() => {
+    let wasOnline = true;
+    const off = NetInfo.addEventListener((st) => {
+      const online = Boolean(st?.isConnected);
+      if (online && !wasOnline) {
+        autoAskedRef.current.clear();
+        try { autoCatchUpVisibleRef.current?.(lastVisibleItemsRef.current); } catch { /* silent */ }
+      }
+      wasOnline = online;
+    });
+    return () => { try { off(); } catch { /* ignore */ } };
+  }, []);
+  // Step 20 — this chat's own auto-download rule changed (Contact/Group info):
+  // ask the bubbles on screen again so "On" takes effect right away.
+  useEffect(() => subscribeChatAutoDownloadRules((changedId) => {
+    if (!changedId || String(changedId) !== String(activeChatId || '')) return;
+    autoAskedRef.current.clear();
+    try { autoCatchUpVisibleRef.current?.(lastVisibleItemsRef.current); } catch { /* silent */ }
+  }), [activeChatId]);
   // Latest handleDownloadMedia for memoized callbacks (voice-note playback).
   const handleDownloadMediaRef = useRef(handleDownloadMedia);
   handleDownloadMediaRef.current = handleDownloadMedia;
@@ -3314,15 +3358,10 @@ export default function ChatScreen({ navigation, route }) {
       const mediaType = msg?.viewOnce?.mediaType
         || msg?.payload?.viewOnce?.mediaType
         || (msg?.type === 'video' || msg?.mediaType === 'video' ? 'video' : 'image');
-      setViewOnceViewer({ streamUrl, mediaType, messageId });
-      // Consumed from this point on — lock the bubble instantly, then persist.
-      setViewOnceLocalStatus((prev) => ({ ...prev, [String(messageId)]: 'opened' }));
-      ChatDatabase.updateMessageViewOnce(messageId, {
-        myStatus: 'opened',
-        openedAt: new Date().toISOString(),
-      }).catch(() => {}).finally(() => {
-        DeviceEventEmitter.emit('chat:thread:update', { chatId: emitChatId });
-      });
+      // The bubble locks only once the media has actually LOADED
+      // (markViewOnceLoaded). If it fails to load, the server lets `open` be
+      // called again for 4 minutes — locking here made that impossible.
+      setViewOnceViewer({ streamUrl, mediaType, messageId, chatId: emitChatId });
     } catch (err) {
       const status = err?.response?.status || err?.statusCode;
       if (status === 410) {
@@ -3337,12 +3376,35 @@ export default function ChatScreen({ navigation, route }) {
           .catch(() => {})
           .finally(() => DeviceEventEmitter.emit('chat:thread:update', { chatId: emitChatId }));
       } else {
-        Alert.alert('Error', 'Could not open this media. Please try again.');
+        // Only 409/410 consume the message. No network, 429, 5xx: it stays
+        // openable.
+        Alert.alert('Couldn’t open', 'Could not open this media. Check your connection and try again.');
       }
     } finally {
       setViewOnceOpening(null);
     }
   }, [isConnected, viewOnceOpening, chatData]);
+
+  // The view-once media rendered → now it counts as opened: lock + persist.
+  const markViewOnceLoaded = useCallback((viewer) => {
+    const messageId = viewer?.messageId;
+    if (!messageId) return;
+    setViewOnceLocalStatus((prev) => (prev[String(messageId)] === 'opened'
+      ? prev
+      : { ...prev, [String(messageId)]: 'opened' }));
+    ChatDatabase.updateMessageViewOnce(messageId, {
+      myStatus: 'opened',
+      openedAt: new Date().toISOString(),
+    }).catch(() => {}).finally(() => {
+      DeviceEventEmitter.emit('chat:thread:update', { chatId: viewer?.chatId || null });
+    });
+  }, []);
+
+  // Stream failed to load: close, keep the bubble openable, say so.
+  const onViewOnceLoadError = useCallback(() => {
+    setViewOnceViewer(null);
+    Alert.alert('Couldn’t load', 'This media didn’t load. Tap it again to retry.');
+  }, []);
 
   const closeViewOnceViewer = useCallback(() => setViewOnceViewer(null), []);
 
@@ -4398,6 +4460,8 @@ export default function ChatScreen({ navigation, route }) {
     if (mapChanged) {
       visibleMapRef.current = nextVisibleMap;
       setTimeout(() => { try { primeVisibleThumbnailsRef.current?.(); } catch {} }, 0);
+      const visibleItems = list.map((e) => e?.item).filter(Boolean);
+      setTimeout(() => { try { autoCatchUpVisibleRef.current?.(visibleItems); } catch {} }, 0);
     }
 
     if (visibleIds.length > 0) {
@@ -9941,12 +10005,16 @@ export default function ChatScreen({ navigation, route }) {
                   resizeMode={ResizeMode.CONTAIN}
                   shouldPlay
                   useNativeControls
+                  onLoad={() => markViewOnceLoaded(viewOnceViewer)}
+                  onError={onViewOnceLoadError}
                 />
               ) : (
                 <Image
                   source={{ uri: viewOnceViewer.streamUrl, cache: 'reload' }}
                   style={{ flex: 1 }}
                   resizeMode="contain"
+                  onLoad={() => markViewOnceLoaded(viewOnceViewer)}
+                  onError={onViewOnceLoadError}
                 />
               )
             ) : null}

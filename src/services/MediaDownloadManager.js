@@ -8,6 +8,8 @@ import mediaService, {
 } from './MediaService';
 import localStorageService from './LocalStorageService';
 import downloadQueue from './DownloadQueue';
+import { reportMediaDownloaded } from './mediaDownloadReport';
+import { rememberUserCancelled, forgetUserCancelled } from '../utils/autoDownloadGate';
 
 export const MEDIA_DOWNLOAD_STATUS = {
   NOT_DOWNLOADED: 'NOT_DOWNLOADED',
@@ -152,6 +154,22 @@ class MediaDownloadManager {
   // mediaId → 'pause' | 'cancel' requested while the run was BETWEEN network
   // attempts (backoff / waiting for the network) — no native task to stop then.
   stopBetweenAttempts = new Map();
+
+  // mediaIds whose CURRENT run was started by auto-download, not by a tap
+  // (Step 17). A tap on the same file while it runs takes it over (removed
+  // here). Used for silent failures and, later, for stopping only automatic
+  // downloads when the network changes.
+  // mediaId -> { message, options } of the automatic run (Step 19: the network
+  // watcher re-checks type + size of each one when the network changes).
+  autoRuns = new Map();
+
+  isAutoDownload(mediaId) {
+    return this.autoRuns.has(String(mediaId || ''));
+  }
+
+  getAutoRuns() {
+    return Array.from(this.autoRuns.entries()).map(([mediaId, run]) => ({ mediaId, ...run }));
+  }
   initialized = false;
   initPromise = null;
 
@@ -372,6 +390,13 @@ class MediaDownloadManager {
     }
 
     const key = String(mediaId);
+    const isAuto = options?.auto === true;
+    if (!isAuto) {
+      // A tap: any earlier cancel no longer applies, and a running automatic
+      // download of this file now belongs to the user.
+      forgetUserCancelled(key).catch(() => {});
+      if (this.autoRuns.delete(key)) this.setState(key, { auto: false });
+    }
     if (this.inFlight.has(key)) {
       // Resume tapped while the run is still between attempts: withdraw the
       // pending pause/cancel instead of letting the old run honour it.
@@ -396,6 +421,7 @@ class MediaDownloadManager {
       }
     }
 
+    if (isAuto) this.autoRuns.set(key, { message, options });
     const run = (async () => {
       // Claim the media for the WHOLE run (incl. backoff / offline waits) so
       // DownloadQueue's boot/reconnect resume never starts a second copy.
@@ -405,6 +431,7 @@ class MediaDownloadManager {
         progress: Number(this.getState(key)?.progress || 0),
         localPath: null,
         error: null,
+        auto: isAuto,
       });
 
       const chatIdForRecord = options?.chatId || identity.chatId || message?.chatId;
@@ -573,10 +600,35 @@ class MediaDownloadManager {
           } catch {}
         }
 
+        // An automatic download counts like a tap for the sender's blue tick
+        // (a tapped download is reported by the chat screen itself).
+        if (this.autoRuns.has(key)) {
+          const reportMessageId = identity.messageId || message?.messageId || message?.serverMessageId || null;
+          const reportChatId = options?.reportChatId || identity.groupId || message?.groupId || chatIdForRecord;
+          if (reportMessageId && reportChatId) {
+            reportMediaDownloaded({ messageId: String(reportMessageId), chatId: String(reportChatId) }).catch(() => {});
+          }
+        }
+
         return localPath;
       }
 
       const errorMessage = finalError?.message || 'download failed';
+
+      // Automatic download failed: stay silent. No FAILED state (that shows
+      // "Download failed"), just the normal tap-to-download button again.
+      // A server "unavailable" answer is still stored by MediaService
+      // (mediaStatus in SQLite), so a really lost file still says so.
+      if (this.autoRuns.has(key)) {
+        this.setState(key, {
+          status: MEDIA_DOWNLOAD_STATUS.NOT_DOWNLOADED,
+          progress: 0,
+          localPath: null,
+          error: null,
+          auto: false,
+        });
+        throw finalError || new Error(errorMessage);
+      }
 
       try {
         await localStorageService.upsertMediaFile({
@@ -603,6 +655,7 @@ class MediaDownloadManager {
       throw finalError || new Error(errorMessage);
     })().finally(() => {
       this.inFlight.delete(key);
+      this.autoRuns.delete(key);
       mediaService.releaseDownload(key);
     });
 
@@ -649,6 +702,8 @@ class MediaDownloadManager {
   async cancel(mediaId) {
     if (!mediaId) return;
     const key = String(mediaId);
+    // Only the user cancels: auto-download must never bring this file back.
+    rememberUserCancelled(key).catch(() => {});
     if (this.inFlight.has(key) && !mediaService.activeDownloads?.has?.(key)) {
       this.stopBetweenAttempts.set(key, 'cancel');
     }
