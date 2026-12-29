@@ -36,6 +36,12 @@ import { isBusinessChat, isBusinessPeerInChats, looksLikeBusinessSender, BUSINES
 import BusinessDetailsCard from "../../components/BusinessDetailsCard";
 import AppImage from '../../components/AppImage';
 import useChatAutoDownloadRule from "../../hooks/useChatAutoDownloadRule";
+import MediaLinksDocsRow from "../../components/MediaLinksDocsRow";
+import ChatToggleRow from "../../components/ChatToggleRow";
+import ChatLockRow from "../../components/ChatLockRow";
+import { navigateToChat } from "../../utils/navigateToChat";
+import { privateChatIdFor } from "../../utils/mediaGallery";
+import useChatLockState from '../../hooks/useChatLockState';
 
 const { width } = Dimensions.get('window');
 const HERO_HEIGHT = Math.min(width, 430);
@@ -78,21 +84,38 @@ export default function UserB({ navigation, route }) {
   const [blockBusy, setBlockBusy] = useState(false);
 
   // Safe access to realtime context
-  let muteChat, unmuteChat, chatList;
+  let muteChat, unmuteChat, pinChat, unpinChat, archiveChat, unarchiveChat, chatList, archivedChatList, lockedChatList;
   try {
     const actions = useRealtimeChatActions();
     muteChat = actions.muteChat;
     unmuteChat = actions.unmuteChat;
-    chatList = useRealtimeChatLists().chatList;
+    pinChat = actions.pinChat;
+    unpinChat = actions.unpinChat;
+    archiveChat = actions.archiveChat;
+    unarchiveChat = actions.unarchiveChat;
+    const lists = useRealtimeChatLists();
+    chatList = lists.chatList;
+    archivedChatList = lists.archivedChatList || [];
+    lockedChatList = lists.lockedChatList || [];
   } catch (e) {
     muteChat = () => {};
     unmuteChat = () => {};
+    pinChat = () => {};
+    unpinChat = () => {};
+    archiveChat = () => {};
+    unarchiveChat = () => {};
     chatList = [];
+    archivedChatList = [];
+    lockedChatList = [];
   }
 
   // Normalize peer object
   const peer = routeItem?.peerUser ? routeItem.peerUser : (routeItem || {});
-  const peerId = peer?._id || peer?.userId || peer?.id || null;
+  // A raw chat-list row (no peerUser) has the chat id in `_id`: its peer is
+  // `peerUserId`. Reading `_id` there made the self chat miss "Message
+  // yourself" and asked groups-in-common for a chat id.
+  const peerId = (!routeItem?.peerUser && routeItem?.peerUserId)
+    || peer?._id || peer?.userId || peer?.id || null;
   const chatId = routeItem?.chatId || routeItem?._id || null;
   // Business-API sender (docs/BUSINESS_CHAT_README.md §3.7): "Business account",
   // no Message / call actions, no number / email / username / groups in common,
@@ -104,9 +127,10 @@ export default function UserB({ navigation, route }) {
     : null;
 
   // Get mute state
-  const chatItem = (chatList || []).find(c => (c?.chatId || c?._id) === chatId) || routeItem || {};
-  const { summary: autoDownloadSummary } = useChatAutoDownloadRule(chatId);
-  const isMuted = chatItem?.isMuted || false;
+  // Locked chats (Step 30) left both lists; their row is still this chat's row.
+  const allChatRows = [...(chatList || []), ...(archivedChatList || []), ...(lockedChatList || [])];
+  const chatItem = allChatRows.find(c => (c?.chatId || c?._id) === chatId) || routeItem || {};
+
 
   // Local device-saved contact (from SQLite). When present, its name/phone wins.
   const [localContact, setLocalContact] = useState(null);
@@ -422,16 +446,8 @@ export default function UserB({ navigation, route }) {
     });
   }, [navigation, routeItem, peer, chatId]);
 
-  // Single-tap mute toggle — no duration prompt.
-  // Mutes "Always" by default; tap again to unmute.
-  const handleMutePress = useCallback(() => {
-    if (!chatId) return;
-    if (isMuted) {
-      unmuteChat(chatId);
-    } else {
-      muteChat(chatId, 0); // 0 = Always
-    }
-  }, [isMuted, chatId, muteChat, unmuteChat]);
+  // Single-tap mute toggle (Always) — handleMutePress is defined below with
+  // the resolved chat id (Step 28).
 
   // In-app audio/video calls (WhatsApp parity) via the call engine. Falls back
   // to the phone dialer only if we have no userId to place an in-app call.
@@ -531,6 +547,65 @@ export default function UserB({ navigation, route }) {
   // top bar all share the page `background` token, so nothing reads as a
   // different-shade surface. Cards stay delineated only by their hairline edge.
   const pageBg = theme.colors.background;
+  // Step 27 gallery: the server's 1:1 chat id. Opened from a group member the
+  // route item is the USER (its _id is not a chat id), so find the chat row
+  // with this peer, else build u_<a>_<b>.
+  const galleryChatRow = (() => {
+    if (chatId && String(chatId).startsWith('u_')) return chatItem?.chatId ? chatItem : null;
+    if (!peerId) return null;
+    return allChatRows.find((c) => {
+      if (c?.chatType === 'group' || c?.isGroup) return false;
+      const p = c?.peerUser?._id || c?.peerUser?.userId || c?.peerUserId;
+      return p && String(p) === String(peerId);
+    }) || null;
+  })();
+  const galleryChatId = (chatId && String(chatId).startsWith('u_'))
+    ? String(chatId)
+    : (galleryChatRow?.chatId && String(galleryChatRow.chatId).startsWith('u_')
+      ? String(galleryChatRow.chatId)
+      : privateChatIdFor(selfUserId, peerId));
+  // Step 28: Mute / Pin / Archive / auto-download act on THIS chat id (the
+  // route's chatId is a user id when opened from a group member).
+  const infoChatId = galleryChatId;
+  const infoChatRow = galleryChatRow
+    || allChatRows.find((c) => String(c?.chatId || c?._id || '') === String(infoChatId || ''))
+    || null;
+  const isMuted = Boolean(infoChatRow?.isMuted ?? chatItem?.isMuted);
+  const isPinned = Boolean(infoChatRow?.isPinned);
+  const isArchived = Boolean(infoChatRow?.isArchived);
+  const { summary: autoDownloadSummary } = useChatAutoDownloadRule(infoChatId);
+  // Step 30: a locked chat's media stays hidden until it is opened.
+  const { hidden: chatContentHidden, locked: chatIsLocked } = useChatLockState(infoChatId, chatId);
+  const isSelfPeer = routeItem?.isSelfChat === true
+    || Boolean(selfUserId && peerId && String(selfUserId) === String(peerId));
+  const handleMutePress = () => {
+    if (!infoChatId) return;
+    if (isMuted) unmuteChat(infoChatId, 'private');
+    else muteChat(infoChatId, 0, 'private'); // 0 = Always
+  };
+  const handlePinPress = () => {
+    if (!infoChatRow) return;
+    if (isPinned) unpinChat(infoChatId, 'private');
+    else pinChat(infoChatId, 'private');
+  };
+  const handleArchivePress = () => {
+    if (!infoChatRow) return;
+    if (isArchived) unarchiveChat(infoChatId, 'private');
+    else archiveChat(infoChatId, 'private');
+  };
+  // Search: this chat with its search bar open (back to it when it is the
+  // chat under us in the stack).
+  const handleSearch = () => {
+    navigateToChat(navigation, {
+      chatKeys: [infoChatId, chatId].filter(Boolean),
+      item: infoChatRow || routeItem,
+      params: {
+        openSearch: String(Date.now()),
+        ...(infoChatRow ? {} : { user: peer, chatId: infoChatId, hasExistingChat: false }),
+      },
+    });
+  };
+
   const cardBg = theme.colors.background;
   const dividerClr = theme.colors.borderColor;
   const headerBg = theme.colors.background;
@@ -667,13 +742,20 @@ export default function UserB({ navigation, route }) {
 
         {/* ─── Action buttons (Message · Audio · Video) — WhatsApp grouped card ─── */}
         {/* A business: no Message / Audio / Video (read-only, takes no calls). */}
-        {isBusinessPeer ? null : (
+        {/* Step 28: + Search. "Message yourself" and a business: Search only. */}
+        {(isBusinessPeer || isSelfPeer) ? (
+        <View style={[styles.actionsCard, { backgroundColor: cardBg }]}>
+          <ActionColumn icon="search" label="Search" color={themeColor} onPress={handleSearch} />
+        </View>
+        ) : (
         <View style={[styles.actionsCard, { backgroundColor: cardBg }]}>
           <ActionColumn icon="chatbubble" label="Message" color={themeColor} onPress={handleMessage} />
           <View style={[styles.actionDivider, { backgroundColor: dividerClr }]} />
           <ActionColumn icon="call" label="Audio" color={themeColor} onPress={handleCall} disabled={callBusy || callBlocked} />
           <View style={[styles.actionDivider, { backgroundColor: dividerClr }]} />
           <ActionColumn icon="videocam" label="Video" color={themeColor} onPress={handleVideoCall} disabled={callBusy || callBlocked} />
+          <View style={[styles.actionDivider, { backgroundColor: dividerClr }]} />
+          <ActionColumn icon="search" label="Search" color={themeColor} onPress={handleSearch} />
         </View>
         )}
 
@@ -752,6 +834,22 @@ export default function UserB({ navigation, route }) {
           </View>
         ) : null}
 
+        {/* ─── Media, links and docs (Step 27) ─── */}
+        {galleryChatId && !chatContentHidden ? (
+          <MediaLinksDocsRow
+            chatId={galleryChatId}
+            myUserId={selfUserId}
+            colors={{ primaryTextColor: primaryText, placeHolderTextColor: subText }}
+            accent={themeColor}
+            cardStyle={[styles.card, { backgroundColor: cardBg }]}
+            onPress={() => navigation.navigate('ChatMediaGallery', {
+              chatId: galleryChatId,
+              title: displayName || '',
+              chatItem: galleryChatRow,
+            })}
+          />
+        ) : null}
+
         {/* ─── Groups in common (always shown; empty state like the web) ─── */}
         {peerId && !isBusinessPeer ? (() => {
           const n = commonGroups.length;
@@ -792,8 +890,8 @@ export default function UserB({ navigation, route }) {
           );
         })() : null}
 
-        {/* ─── Notifications (Mute toggle) ─── */}
-        {chatId ? (
+        {/* ─── Notifications (Mute) + Pin / Archive (Step 28) ─── */}
+        {infoChatId ? (
           <View style={[styles.card, { backgroundColor: cardBg }]}>
             <View style={styles.card_row}>
               <View style={[styles.rowIconWrap, { backgroundColor: themeColor + '18' }]}>
@@ -808,17 +906,30 @@ export default function UserB({ navigation, route }) {
               <Switch
                 value={isMuted}
                 onValueChange={handleMutePress}
+                accessibilityLabel="Mute notifications"
                 trackColor={{ false: isDarkMode ? '#3A4A54' : '#D1D7DB', true: themeColor + '99' }}
                 thumbColor={isMuted ? themeColor : (isDarkMode ? '#cfd6da' : '#ffffff')}
                 ios_backgroundColor={isDarkMode ? '#3A4A54' : '#D1D7DB'}
               />
             </View>
+            {/* A locked chat lives only in "Locked chats": no Pin / Archive. */}
+            {infoChatRow && !chatIsLocked ? (
+              <>
+                <ChatToggleRow icon="pin-outline" label="Pin chat" value={isPinned} onChange={handlePinPress}
+                  accent={themeColor} primaryText={primaryText} subText={subText} isDarkMode={isDarkMode} divider={dividerClr} />
+                <ChatToggleRow icon="archive-outline" label="Archive chat" value={isArchived} onChange={handleArchivePress}
+                  accent={themeColor} primaryText={primaryText} subText={subText} isDarkMode={isDarkMode} divider={dividerClr} />
+              </>
+            ) : null}
+            {/* Step 31: lock / change / remove / forgot */}
+            <ChatLockRow locked={chatIsLocked} accent={themeColor} primaryText={primaryText} subText={subText} divider={dividerClr}
+              onPress={() => navigation.navigate('ChatLockSettings', { chatId: infoChatId, title: displayName || '' })} />
             {/* Step 20: this chat's own media auto-download rule */}
             <TouchableOpacity
               activeOpacity={0.6}
               accessibilityRole="button"
               accessibilityLabel="Media auto-download"
-              onPress={() => navigation.navigate('ChatAutoDownload', { chatId, title: displayName || "" })}
+              onPress={() => navigation.navigate('ChatAutoDownload', { chatId: infoChatId, title: displayName || "" })}
               style={[styles.card_row, { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: dividerClr }]}
             >
               <View style={[styles.rowIconWrap, { backgroundColor: themeColor + '18' }]}>

@@ -26,6 +26,7 @@ import AppSearchBar from '../../components/AppSearchBar';
 // peer's OWN profile name (never their @username or a "+" from the number).
 import PersonAvatar from '../../components/GroupSenderAvatar';
 import AppImage from '../../components/AppImage';
+import { isChatLocked } from '../../services/chatLockStore';
 
 // Same display rule as every other surface: my saved name → the peer's number
 // → their own account name only when no number is known.
@@ -157,6 +158,8 @@ export default function ForwardMessageScreen({ navigation, route }) {
     // it rendered every chat twice. Realtime is applied last so it wins.
     const chatMap = new Map();
     const put = (chat) => {
+      // Locked chats (Step 30) are never forward targets.
+      if (!chat || chat.isLocked === true || isChatLocked(chat.chatId || chat._id)) return;
       const key = chatIdentityKey(chat);
       if (!key) return;
       chatMap.set(key, mergeChatRows(chatMap.get(key), chat));

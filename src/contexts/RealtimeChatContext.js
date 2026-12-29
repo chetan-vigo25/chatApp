@@ -41,7 +41,14 @@ import { parseHiddenPayload, applyHiddenToStore, refreshChatPreviewAfterRemoval 
 import { syncPendingScheduled } from '../utils/scheduledListSync';
 import { applyReactionEventToStore } from '../utils/reactionSync';
 import { normalizeLastReaction } from '../utils/chatListReaction';
+import {
+  startChatLockStore, applyChatLockRows, applyChatLockUpdate, refreshChatLocks,
+  isChatLocked, subscribeChatLocks,
+} from '../services/chatLockStore';
 
+// How long a pin / archive / mute toggled on this device wins over a chat-list
+// row that does not show it yet (the server's answer is normally < 2 s).
+const OPTIMISTIC_FLAGS_WINDOW_MS = 15000;
 const TYPING_TTL = 10000;
 const CHAT_HIGHLIGHT_TTL = 2000;
 const CHAT_UPDATE_BATCH_WINDOW = 90;
@@ -848,8 +855,13 @@ const buildStorageChatList = (state) => {
   });
 };
 
+// Locked chats (Step 30) are left out of the Chats-tab badge: their unread
+// shows only on the "Locked chats" row, so the badge reveals nothing.
 const recomputeTotalUnread = (unreadByChat) => {
-  return Object.values(unreadByChat || {}).reduce((sum, count) => sum + Number(count || 0), 0);
+  return Object.entries(unreadByChat || {}).reduce(
+    (sum, [chatId, count]) => (isChatLocked(chatId) ? sum : sum + Number(count || 0)),
+    0,
+  );
 };
 
 const unwrapPayload = (payload = {}) => {
@@ -893,6 +905,14 @@ const normalizeTypingPayload = (payload = {}) => {
 
 const reducer = (state, action) => {
   switch (action.type) {
+    // Step 30: the lock list changed — re-derive the lists (lockVersion is in
+    // their memo deps) and the badge total.
+    case 'CHAT_LOCKS_CHANGED':
+      return {
+        ...state,
+        lockVersion: (state.lockVersion || 0) + 1,
+        totalUnread: recomputeTotalUnread(state.unreadByChat),
+      };
     case 'RESET_STATE': {
       return {
         ...initialState,
@@ -1062,10 +1082,21 @@ const reducer = (state, action) => {
         const localIsNewer = prevLastMsgTs > 0 && incomingLastMsgTs > 0 && prevLastMsgTs > incomingLastMsgTs;
         const preserveLocal = preserveEdit || localIsNewer;
 
-        // Preserve local isArchived/isPinned/isMuted if set optimistically but API hasn't caught up
-        const preserveArchived = Boolean(prev?.isArchived) && !Boolean(chat?.isArchived);
-        const preservePinned = Boolean(prev?.isPinned) && !Boolean(chat?.isPinned);
-        const preserveMuted = Boolean(prev?.isMuted) && !Boolean(chat?.isMuted);
+        // Preserve local isArchived/isPinned/isMuted if set optimistically but API hasn't caught up.
+        // ONLY for a short window after this device toggled them: before, a
+        // local `true` beat the server's `false` forever, so one stale `true`
+        // (e.g. a list snapshot taken between an archive and an unpin) pinned
+        // or muted the chat for good — the info screen showed it on after the
+        // user had turned it off.
+        const flagsFresh = (Date.now() - Number(prev?._flagsTouchedAt || 0)) < OPTIMISTIC_FLAGS_WINDOW_MS;
+        const preserveArchived = flagsFresh && Boolean(prev?.isArchived) && !Boolean(chat?.isArchived);
+        const preservePinned = flagsFresh && Boolean(prev?.isPinned) && !Boolean(chat?.isPinned);
+        const preserveMuted = flagsFresh && Boolean(prev?.isMuted) && !Boolean(chat?.isMuted);
+        // chat:list sends no `isPinned` for an unpinned chat — only
+        // `pinnedAt: null`. A missing key must not keep an old local `true`.
+        const hasKey = (k) => Object.prototype.hasOwnProperty.call(chat || {}, k);
+        const serverPinned = hasKey('isPinned') ? Boolean(chat.isPinned)
+          : (hasKey('pinnedAt') ? Boolean(chat.pinnedAt) : undefined);
 
         // Business sender flag is sticky: a row without it never clears it.
         const bizFlag = isGroupChat ? undefined : mergeBusinessFlag(chat, prev);
@@ -1103,6 +1134,7 @@ const reducer = (state, action) => {
           lastMessageAt: preserveLocal
             ? (prev?.lastMessageAt || prevLastMsg?.createdAt || chat?.lastMessageAt)
             : (chat?.lastMessageAt || prev?.lastMessageAt || chat?.lastMessage?.createdAt || prev?.lastMessage?.createdAt),
+          ...(serverPinned !== undefined ? { isPinned: serverPinned } : {}),
           ...(preserveArchived ? { isArchived: true } : {}),
           ...(preservePinned ? { isPinned: true, pinnedAt: prev?.pinnedAt } : {}),
           ...(preserveMuted ? { isMuted: true, mutedUntil: prev?.mutedUntil } : {}),
@@ -1230,6 +1262,9 @@ const reducer = (state, action) => {
         [chatId]: {
           ...existing,
           ...payload.patch,
+          // When this device last toggled pin/archive/mute (HYDRATE_CHATS keeps
+          // the local value against an older server row only shortly after).
+          _flagsTouchedAt: Date.now(),
           chatId,
           _id: normalizeId(existing._id) || chatId,
           timestamp: payload.patch?.timestamp || existing?.timestamp || getChatTimestampIso(existing),
@@ -3082,6 +3117,12 @@ export function RealtimeChatProvider({ children }) {
   // Step 19: pause automatic downloads the new network/settings no longer
   // allow, resume them when allowed again (event-driven, no polling).
   useEffect(() => startAutoDownloadNetworkWatch(), []);
+
+  // Step 29: chat lock list (boot, user change, foreground, list rows, socket).
+  useEffect(() => {
+    startChatLockStore();
+    return subscribeChatLocks(() => dispatch({ type: 'CHAT_LOCKS_CHANGED' }));
+  }, []);
 
   // ─── External store over `state` ───
   // `stateRef` is assigned during render so a selector reading it mid-render
@@ -5164,6 +5205,12 @@ export function RealtimeChatProvider({ children }) {
     socket.on('mute:updated', onMuteUpdated);
     socket.on('mute:sync:response', onMuteSyncResponse);
     socket.on('chat:archive:response', onChatArchiveResponse);
+    // Chat lock (Step 29): the lock list follows the account across devices.
+    // A reconnect may have missed chat:lock:updated, so re-read the list then.
+    const onChatLockUpdated = (payload) => applyChatLockUpdate(payload);
+    const onLockSocketAuthed = () => { refreshChatLocks(); };
+    socket.on('chat:lock:updated', onChatLockUpdated);
+    socket.on('authenticated', onLockSocketAuthed);
     socket.on('chat:unarchive:response', onChatUnarchiveResponse);
     socket.on('chat:cleared:me', onChatCleared);
     socket.on('chat:cleared:everyone', onChatCleared);
@@ -6320,6 +6367,8 @@ export function RealtimeChatProvider({ children }) {
       () => socket.off('mute:updated', onMuteUpdated),
       () => socket.off('mute:sync:response', onMuteSyncResponse),
       () => socket.off('chat:archive:response', onChatArchiveResponse),
+      () => socket.off('chat:lock:updated', onChatLockUpdated),
+      () => socket.off('authenticated', onLockSocketAuthed),
       () => socket.off('chat:unarchive:response', onChatUnarchiveResponse),
       () => socket.off('chat:cleared:me', onChatCleared),
       () => socket.off('chat:cleared:everyone', onChatCleared),
@@ -6564,6 +6613,8 @@ export function RealtimeChatProvider({ children }) {
   }, [state.currentUserId]);
 
   const hydrateChats = useCallback(async (inputChats, opts = {}) => {
+    // Rows that carry `isLocked` (socket chat:list, REST list) feed the lock list.
+    try { applyChatLockRows(inputChats); } catch (_) { /* best-effort */ }
     // The server's count can lag a read that is still in flight — never let
     // it re-badge the chat that is open or was read moments ago.
     const liveActive = stateRef.current?.activeChatId ? normalizeId(stateRef.current.activeChatId) : null;
@@ -7258,15 +7309,28 @@ export function RealtimeChatProvider({ children }) {
     return out;
   };
 
+  // Step 30: locked chats leave the main list and Archived; they live only in
+  // `lockedChatList` (the "Locked chats" row / screen). Every consumer of the
+  // two main lists (forward, share, search pools …) thus never sees them.
   const chatList = useMemo(() => {
-    return state.sortedChatIds.map((chatId) => buildChatRow(chatId, { withPresenceFallback: true }));
+    return state.sortedChatIds
+      .filter((chatId) => !isChatLocked(chatId))
+      .map((chatId) => buildChatRow(chatId, { withPresenceFallback: true }));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [state.sortedChatIds, state.chatMap, state.presenceByUser, state.typingStates, state.unreadByChat, state.highlightByChat, state.currentUserId]);
+  }, [state.sortedChatIds, state.chatMap, state.presenceByUser, state.typingStates, state.unreadByChat, state.highlightByChat, state.currentUserId, state.lockVersion]);
 
   const archivedChatList = useMemo(() => {
-    return state.archivedChatIds.map((chatId) => buildChatRow(chatId, { withPresenceFallback: false }));
+    return state.archivedChatIds
+      .filter((chatId) => !isChatLocked(chatId))
+      .map((chatId) => buildChatRow(chatId, { withPresenceFallback: false }));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [state.archivedChatIds, state.chatMap, state.presenceByUser, state.typingStates, state.unreadByChat, state.highlightByChat, state.currentUserId]);
+  }, [state.archivedChatIds, state.chatMap, state.presenceByUser, state.typingStates, state.unreadByChat, state.highlightByChat, state.currentUserId, state.lockVersion]);
+
+  const lockedChatList = useMemo(() => {
+    const ids = [...state.sortedChatIds, ...state.archivedChatIds].filter((chatId) => isChatLocked(chatId));
+    return ids.map((chatId) => buildChatRow(chatId, { withPresenceFallback: false }));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [state.sortedChatIds, state.archivedChatIds, state.chatMap, state.presenceByUser, state.typingStates, state.unreadByChat, state.highlightByChat, state.currentUserId, state.lockVersion]);
 
   // Actions only — every entry is useCallback-stable, so this value's identity
   // holds across realtime traffic and action-only consumers never re-render.
@@ -7376,8 +7440,8 @@ export function RealtimeChatProvider({ children }) {
 
   // The two derived lists, recomputed only when the chat list itself changes.
   const listsValue = useMemo(
-    () => ({ chatList, archivedChatList }),
-    [chatList, archivedChatList],
+    () => ({ chatList, archivedChatList, lockedChatList }),
+    [chatList, archivedChatList, lockedChatList],
   );
 
   return (

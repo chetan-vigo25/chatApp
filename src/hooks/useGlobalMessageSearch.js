@@ -5,6 +5,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import ChatDatabase from '../services/ChatDatabase';
 import { searchAllChats } from '../services/chatSearchService';
+import { isChatLocked } from '../services/chatLockStore';
 import {
   buildGlobalSearchPayload, cleanGlobalResults, hasSearchCriteria, localSearch, SEARCH_PAGE_LIMIT,
 } from '../utils/chatSearch';
@@ -41,7 +42,14 @@ export default function useGlobalMessageSearch({ query, type, dateFilter, enable
   const mountedRef = useRef(true);
   // Set true in the body too: Fast Refresh runs the cleanup and then the effect again.
   useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false; }; }, []);
-  const setRowsBoth = (list) => { rowsRef.current = list; setRows(list); };
+  // Locked chats (Step 30) never show here: the server already leaves them out
+  // of message:search:global; this also covers the offline SQLite scan and a
+  // chat locked while results were on screen.
+  const setRowsBoth = (list) => {
+    const visible = (list || []).filter((r) => !isChatLocked(r?.chatId) && !isChatLocked(r?.groupId));
+    rowsRef.current = visible;
+    setRows(visible);
+  };
 
   const crit = { query, type, dateFilter };
   const active = enabled && hasSearchCriteria(crit);

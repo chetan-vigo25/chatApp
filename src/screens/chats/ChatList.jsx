@@ -67,6 +67,10 @@ import { ImageZoom } from '@likashefqet/react-native-image-zoom';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { ChatListTick } from '../../components/MessageTicks';
 import AppImage from '../../components/AppImage';
+import { isChatLocked } from '../../services/chatLockStore';
+import {
+  loadChatVaultIndex, hasAnySavedChatPassword, canUseChatLockBiometrics, isChatVaultOpen, openChatVault,
+} from '../../services/chatLockVault';
 const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
 
 // Debug switch for tracing WHERE the chat list comes from (SQLite cache vs the
@@ -595,15 +599,19 @@ export default function ChatList({ navigation }) {
   const {
     chatList: realtimeChatList,
     archivedChatList: realtimeArchivedChatList,
+    lockedChatList: realtimeLockedChatList = [],
   } = useRealtimeChatLists();
 
+  // Locked chats (Step 30) never appear here — not even from the Redux
+  // fallback; they live behind the "Locked chats" row.
+  const notLocked = (chat) => !isChatLocked(chat?.chatId || chat?._id) && chat?.isLocked !== true;
   const effectiveChatList = Array.isArray(realtimeChatList)
     ? realtimeChatList
-    : (Array.isArray(chatsData) ? chatsData.filter((chat) => !chat?.isArchived) : []);
+    : (Array.isArray(chatsData) ? chatsData.filter((chat) => !chat?.isArchived && notLocked(chat)) : []);
 
   const effectiveArchivedChatList = Array.isArray(realtimeArchivedChatList)
     ? realtimeArchivedChatList
-    : (Array.isArray(chatsData) ? chatsData.filter((chat) => Boolean(chat?.isArchived)) : []);
+    : (Array.isArray(chatsData) ? chatsData.filter((chat) => Boolean(chat?.isArchived) && notLocked(chat)) : []);
 
   // Guarantee a unique-per-contact list — never render two rows for the same
   // peer user id. (Defensive: the realtime reducer alias-merges on updates, but
@@ -1767,6 +1775,18 @@ export default function ChatList({ navigation }) {
     closeActionMenu();
   }, [selectedChatItem, requestChatInfo, navigation, closeActionMenu]);
 
+  // Step 31: "Lock chat" from the selection header (one chat selected).
+  const onLockSelectedChat = useCallback(() => {
+    const it = getSelectedChats()[0];
+    const isGroup = it?.chatType === 'group' || it?.isGroup;
+    const id = isGroup ? (it?.groupId || it?.group?._id || it?.chatId || it?._id) : (it?.chatId || it?._id);
+    if (!id) return;
+    const title = it?.chatName || it?.groupName || it?.group?.name
+      || (it?.peerUser && (it.peerUser.hideContact && it.peerUser.userName ? `@${it.peerUser.userName}` : it.peerUser.fullName)) || '';
+    exitSelectionMode();
+    navigation.navigate('ChatLockSettings', { chatId: String(id), title, view: 'set' });
+  }, [getSelectedChats, navigation, exitSelectionMode]);
+
   const onDeleteChat = useCallback(() => {
     setDeleteForEveryone(false);
     // Dismiss the sheet Modal(s) FIRST, then present the confirm Modal once the
@@ -1939,7 +1959,16 @@ export default function ChatList({ navigation }) {
 
   useEffect(() => {
     if (Array.isArray(chatsData)) {
-      hydrateChats(chatsData);
+      // The REST chat list always reports `archived: false` for GROUP rows
+      // (the socket chat:list carries the real per-user isArchived). Letting
+      // it through un-archived every group on each launch, so drop the flag
+      // from REST group rows; socket chat:list + archive events own it.
+      hydrateChats(chatsData.map((c) => {
+        if (!c || !(c.chatType === 'group' || c.isGroup)) return c;
+        if (!('archived' in c) && !('isArchived' in c)) return c;
+        const { archived, isArchived, ...rest } = c;
+        return rest;
+      }));
     }
   }, [chatsData, hydrateChats]);
 
@@ -2138,6 +2167,46 @@ export default function ChatList({ navigation }) {
     );
   };
 
+  // WhatsApp-style "Locked chats" row at the very top. With a password saved
+  // behind the fingerprint, the folder opens after "Unlock to continue".
+  const lockedUnreadChats = realtimeLockedChatList.filter((c) => Number(c?.unreadCount || 0) > 0).length;
+  const openLockedChats = useCallback(async () => {
+    try {
+      await loadChatVaultIndex();
+      if (hasAnySavedChatPassword() && canUseChatLockBiometrics() && !isChatVaultOpen()) {
+        const r = await openChatVault();
+        if (r === 'cancelled') return;
+      }
+    } catch (_) { /* open without the fingerprint */ }
+    navigation.navigate('LockedChats');
+  }, [navigation]);
+
+  const renderLockedRow = () => {
+    if (!realtimeLockedChatList.length) return null;
+    return (
+      <TouchableOpacity
+        onPress={openLockedChats}
+        activeOpacity={0.6}
+        style={styles.archiveRow}
+        accessibilityRole="button"
+        accessibilityLabel="Locked chats"
+      >
+        <View style={[styles.archiveIconWrap, { backgroundColor: theme.colors.themeColor + '12' }]}>
+          <Ionicons name="lock-closed-outline" size={17} color={theme.colors.themeColor} />
+        </View>
+        <Text style={[styles.archiveLabel, { color: theme.colors.primaryTextColor }]}>
+          Locked chats
+        </Text>
+        {lockedUnreadChats > 0 ? (
+          <Text style={[styles.archiveCount, { color: theme.colors.themeColor }]}>
+            {lockedUnreadChats}
+          </Text>
+        ) : null}
+        <Ionicons name="chevron-forward" size={16} color={theme.colors.placeHolderTextColor} />
+      </TouchableOpacity>
+    );
+  };
+
   const renderArchivedRow = () => {
     if (effectiveArchivedChatList.length === 0) return null;
 
@@ -2222,6 +2291,7 @@ export default function ChatList({ navigation }) {
         })}
       </View>
 
+      {renderLockedRow()}
       {renderArchivedRow()}
     </View>
   );
@@ -2270,6 +2340,18 @@ export default function ChatList({ navigation }) {
                       size={20}
                       color={allArmed ? theme.colors.themeColor : iconColor}
                     />
+                  </TouchableOpacity>
+                )}
+                {/* Lock chat (Step 31) — one chat at a time, like WhatsApp */}
+                {selectedChatIds.length === 1 && (
+                  <TouchableOpacity
+                    onPress={onLockSelectedChat}
+                    accessibilityRole="button"
+                    accessibilityLabel="Lock chat"
+                    activeOpacity={0.6}
+                    style={[styles.headerBtn, { backgroundColor: btnBg }]}
+                  >
+                    <Ionicons name="lock-closed-outline" size={20} color={iconColor} />
                   </TouchableOpacity>
                 )}
                 {/* Pin */}

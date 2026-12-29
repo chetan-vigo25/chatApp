@@ -141,6 +141,16 @@ const isUnavailable = (msg, item) => {
   return s === 'unavailable';
 };
 
+// A file the user removed from this phone (gallery delete): the chat's gone
+// mark (per message) or a saved record whose file no longer exists. Any
+// download path outside the chat (e.g. the info gallery) must show "Couldn't
+// download" for these and never fetch them again.
+export const isMediaGoneOnDevice = async (msg, mediaId = null) => {
+  if (await isGoneFromDevice(msg)) return true;
+  const id = sid(mediaId);
+  return id ? hadFileThatIsGone(id) : false;
+};
+
 /**
  * Synchronous part of the rule (no storage reads): returns a reason string when
  * the message may never auto-download, else null. Pure — unit-tested.

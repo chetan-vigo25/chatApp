@@ -23,7 +23,7 @@ import { Ionicons, MaterialCommunityIcons, FontAwesome6 } from '@expo/vector-ico
 import { useDispatch, useSelector } from 'react-redux';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { viewGroup, deleteGroup, transferOwnership } from '../../Redux/Reducer/Group/Group.reducer';
-import { useRealtimeChatActions } from '../../contexts/RealtimeChatContext';
+import { useRealtimeChatActions, useRealtimeChatLists } from '../../contexts/RealtimeChatContext';
 import { getSocket } from '../../Redux/Services/Socket/socket';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useCall } from '../../calls/useCall';
@@ -35,6 +35,13 @@ import useDisplayName from '../../hooks/useDisplayName';
 import FadeScrim, { easedStops } from '../../components/FadeScrim';
 import AppImage from '../../components/AppImage';
 import useChatAutoDownloadRule from '../../hooks/useChatAutoDownloadRule';
+import MediaLinksDocsRow from '../../components/MediaLinksDocsRow';
+import ChatToggleRow from '../../components/ChatToggleRow';
+import ChatLockRow from '../../components/ChatLockRow';
+import AppSearchBar from '../../components/AppSearchBar';
+import { navigateToChat } from '../../utils/navigateToChat';
+import { filterMembers } from '../../utils/memberSearch';
+import useChatLockState from '../../hooks/useChatLockState';
 const AVATAR_COLORS = ['#6C5CE7', '#00B894', '#E17055', '#0984E3', '#E84393', '#00CEC9', '#FDCB6E', '#D63031'];
 const getAvatarColor = (n) => { if (!n) return AVATAR_COLORS[0]; let h = 0; for (let i = 0; i < n.length; i++) h = n.charCodeAt(i) + ((h << 5) - h); return AVATAR_COLORS[Math.abs(h) % AVATAR_COLORS.length]; };
 const showToast = (m) => { Platform.OS === 'android' ? ToastAndroid.show(m, ToastAndroid.SHORT) : Alert.alert('', m); };
@@ -88,7 +95,12 @@ export default function GroupInfo({ navigation, route }) {
   // a live status in the viewer's feed (privacy already applied server-side).
   const contactStatuses = useSelector((s) => s.status?.contactStatuses) || [];
   const { currentGroup, isLoading } = useSelector((s) => s.group);
-  const { leaveGroup, removeChat, removeGroupMember: socketRemoveMember, promoteGroupMember, demoteGroupMember } = useRealtimeChatActions();
+  const {
+    leaveGroup, removeChat, removeGroupMember: socketRemoveMember, promoteGroupMember, demoteGroupMember,
+    muteChat, unmuteChat, pinChat, unpinChat, archiveChat, unarchiveChat,
+  } = useRealtimeChatActions();
+  const { chatList: rtChatList, archivedChatList: rtArchivedChatList, lockedChatList: rtLockedChatList } = useRealtimeChatLists();
+  const [memberQuery, setMemberQuery] = useState('');
   // Device contact directory (local SQLite only) — still read by other parts of
   // this screen; names themselves go through the canonical resolver.
   const { directory } = useContactDirectory();
@@ -150,6 +162,42 @@ export default function GroupInfo({ navigation, route }) {
   const routeItem = route.params?.item;
   const groupId = route.params?.groupId || routeItem?.groupId || routeItem?.group?._id || routeItem?.chatId || routeItem?._id;
   const { summary: autoDownloadSummary } = useChatAutoDownloadRule(groupId);
+  // Step 28: this group's chat-list row (Mute / Pin / Archive state + the id
+  // the chat actions use), from the live lists — archived ones included.
+  // Locked chats (Step 30) left both lists; their row is still this group's row.
+  const groupChatRow = [...(rtChatList || []), ...(rtArchivedChatList || []), ...(rtLockedChatList || [])].find((c) => {
+    const ids = [c?.groupId, c?.group?._id, c?.chatId, c?._id].filter(Boolean).map(String);
+    return groupId && ids.includes(String(groupId));
+  }) || null;
+  const groupActionId = groupChatRow ? String(groupChatRow.chatId || groupChatRow._id) : null;
+  // Step 30: a locked group's media stays hidden until it is opened.
+  const { hidden: chatContentHidden, locked: chatIsLocked } = useChatLockState(groupActionId, groupId);
+  const groupMuted = Boolean(groupChatRow?.isMuted);
+  const groupPinned = Boolean(groupChatRow?.isPinned);
+  const groupArchived = Boolean(groupChatRow?.isArchived);
+  const toggleGroupMute = () => {
+    if (!groupActionId) return;
+    if (groupMuted) unmuteChat(groupActionId, 'group');
+    else muteChat(groupActionId, 0, 'group'); // 0 = Always
+  };
+  const toggleGroupPin = () => {
+    if (!groupActionId) return;
+    if (groupPinned) unpinChat(groupActionId, 'group');
+    else pinChat(groupActionId, 'group');
+  };
+  const toggleGroupArchive = () => {
+    if (!groupActionId) return;
+    if (groupArchived) unarchiveChat(groupActionId, 'group');
+    else archiveChat(groupActionId, 'group');
+  };
+  const openGroupSearch = () => {
+    const key = String(groupId || '');
+    navigateToChat(navigation, {
+      chatKeys: [key, groupActionId].filter(Boolean),
+      item: groupChatRow || routeItem || { chatId: key, _id: key, groupId: key, chatType: 'group', isGroup: true },
+      params: { openSearch: String(Date.now()) },
+    });
+  };
 
   useEffect(() => {
     Animated.timing(fadeAnim, { toValue: 1, duration: 250, useNativeDriver: true }).start();
@@ -637,16 +685,8 @@ export default function GroupInfo({ navigation, route }) {
           </View>
         </View>
 
-        {/* ═══ QUICK ACTIONS ROW ═══ */}
+        {/* ═══ QUICK ACTIONS ROW (Step 28: Audio · Video · Search · Add) ═══ */}
         <View style={styles.quickActions}>
-          <TouchableOpacity
-            onPress={() => navigation.goBack()}
-            activeOpacity={0.7}
-            style={[styles.quickBtn, { backgroundColor: cardBg }]}
-          >
-            <Ionicons name="chatbubble" size={22} color={theme.colors.themeColor} />
-            <Text style={[styles.quickBtnLabel, { color: theme.colors.themeColor }]}>Message</Text>
-          </TouchableOpacity>
           {/* Group audio / video call — rings every other participant.
               Dimmed and inert while another call is in progress (callBusy),
               same rule as the chat-header call button. */}
@@ -654,6 +694,8 @@ export default function GroupInfo({ navigation, route }) {
             onPress={() => startGroupCall('audio')}
             disabled={callBusy}
             activeOpacity={0.7}
+            accessibilityRole="button"
+            accessibilityLabel="Audio"
             style={[styles.quickBtn, { backgroundColor: cardBg }, callBusy && styles.quickBtnDisabled]}
           >
             <Ionicons name="call" size={22} color={theme.colors.themeColor} />
@@ -663,11 +705,35 @@ export default function GroupInfo({ navigation, route }) {
             onPress={() => startGroupCall('video')}
             disabled={callBusy}
             activeOpacity={0.7}
+            accessibilityRole="button"
+            accessibilityLabel="Video"
             style={[styles.quickBtn, { backgroundColor: cardBg }, callBusy && styles.quickBtnDisabled]}
           >
             <Ionicons name="videocam" size={22} color={theme.colors.themeColor} />
             <Text style={[styles.quickBtnLabel, { color: theme.colors.themeColor }]}>Video</Text>
           </TouchableOpacity>
+          <TouchableOpacity
+            onPress={openGroupSearch}
+            activeOpacity={0.7}
+            accessibilityRole="button"
+            accessibilityLabel="Search"
+            style={[styles.quickBtn, { backgroundColor: cardBg }]}
+          >
+            <Ionicons name="search" size={22} color={theme.colors.themeColor} />
+            <Text style={[styles.quickBtnLabel, { color: theme.colors.themeColor }]}>Search</Text>
+          </TouchableOpacity>
+          {canAddMembers ? (
+            <TouchableOpacity
+              onPress={() => navigation.navigate('AddGroupMembers', { groupId, existingMemberIds: members.map((m) => getMemberUser(m).id).filter(Boolean) })}
+              activeOpacity={0.7}
+              accessibilityRole="button"
+              accessibilityLabel="Add"
+              style={[styles.quickBtn, { backgroundColor: cardBg }]}
+            >
+              <Ionicons name="person-add" size={21} color={theme.colors.themeColor} />
+              <Text style={[styles.quickBtnLabel, { color: theme.colors.themeColor }]}>Add</Text>
+            </TouchableOpacity>
+          ) : null}
         </View>
 
         {/* ═══ DESCRIPTION CARD ═══ */}
@@ -742,6 +808,46 @@ export default function GroupInfo({ navigation, route }) {
           </View>
         ) : null}
 
+        {/* ═══ MUTE · PIN · ARCHIVE (Step 28) ═══ */}
+        {groupActionId ? (
+          <View style={[styles.gCard, { backgroundColor: cardBg }]}>
+            <ChatToggleRow icon={groupMuted ? 'notifications-off-outline' : 'notifications-outline'} label="Mute notifications"
+              value={groupMuted} onChange={toggleGroupMute} accent={theme.colors.themeColor}
+              primaryText={theme.colors.primaryTextColor} subText={theme.colors.placeHolderTextColor} isDarkMode={isDarkMode} />
+            {/* A locked chat lives only in "Locked chats": no Pin / Archive. */}
+            {!chatIsLocked ? (
+              <>
+                <ChatToggleRow icon="pin-outline" label="Pin chat" value={groupPinned} onChange={toggleGroupPin}
+                  accent={theme.colors.themeColor} primaryText={theme.colors.primaryTextColor}
+                  subText={theme.colors.placeHolderTextColor} isDarkMode={isDarkMode} divider={dividerBg} />
+                <ChatToggleRow icon="archive-outline" label="Archive chat" value={groupArchived} onChange={toggleGroupArchive}
+                  accent={theme.colors.themeColor} primaryText={theme.colors.primaryTextColor}
+                  subText={theme.colors.placeHolderTextColor} isDarkMode={isDarkMode} divider={dividerBg} />
+              </>
+            ) : null}
+            {/* Step 31: a group's lock is keyed by the group id */}
+            <ChatLockRow locked={chatIsLocked} accent={theme.colors.themeColor} primaryText={theme.colors.primaryTextColor}
+              subText={theme.colors.placeHolderTextColor} divider={dividerBg}
+              onPress={() => navigation.navigate('ChatLockSettings', { chatId: groupId || groupActionId, title: groupName })} />
+          </View>
+        ) : null}
+
+        {/* ═══ MEDIA, LINKS AND DOCS (Step 27) — above the member list ═══ */}
+        {groupId && !chatContentHidden ? (
+          <MediaLinksDocsRow
+            chatId={String(groupId)}
+            myUserId={currentUserId}
+            colors={theme.colors}
+            accent={theme.colors.themeColor}
+            cardStyle={[styles.gCard, { backgroundColor: cardBg }]}
+            onPress={() => navigation.navigate('ChatMediaGallery', {
+              chatId: String(groupId),
+              title: groupName,
+              chatItem: routeItem || null,
+            })}
+          />
+        ) : null}
+
         {/* ═══ MEMBERS SECTION ═══ */}
         <Text style={[styles.gSectionLabel, { color: theme.colors.placeHolderTextColor }]}>
           {memberCount} {memberCount === 1 ? 'PARTICIPANT' : 'PARTICIPANTS'}
@@ -755,7 +861,36 @@ export default function GroupInfo({ navigation, route }) {
               <Text style={[styles.addMemberText, { color: theme.colors.themeColor }]}>Add participants</Text>
             </TouchableOpacity>
           )}
-          {members.map((member, i) => renderMember(member, i))}
+          {/* Step 28: search by the name the row shows or @username — never by
+              the number of a member who hides it (utils/memberSearch). */}
+          <View style={styles.memberSearchWrap}>
+            <AppSearchBar
+              value={memberQuery}
+              onChangeText={setMemberQuery}
+              placeholder="Search participants"
+              accessibilityLabel="Search participants"
+            />
+          </View>
+          {(() => {
+            const shown = filterMembers(members, memberQuery, (m) => {
+              const u = getMemberUser(m);
+              const isSelf = String(u.id) === String(currentUserId);
+              return {
+                displayName: resolveMemberName(m) + (isSelf ? ' (You)' : ''),
+                pushName: isSelf ? null : resolveMemberPushName(m),
+                userName: u.userName,
+                hideContact: u.hideContact,
+              };
+            });
+            if (!shown.length) {
+              return (
+                <Text style={[styles.memberSearchEmpty, { color: theme.colors.placeHolderTextColor }]}>
+                  No participants found
+                </Text>
+              );
+            }
+            return shown.map((member, i) => renderMember(member, i));
+          })()}
         </View>
 
         {/* ═══ ACTIONS ═══ */}
@@ -953,6 +1088,8 @@ const styles = StyleSheet.create({
   // Grouped inset card (WhatsApp)
   gCard: { marginHorizontal: 10, marginTop: 12, borderRadius: 14, overflow: 'hidden', borderWidth: StyleSheet.hairlineWidth, borderColor: 'rgba(128,128,128,0.18)' },
   gCardPad: { paddingHorizontal: 12, paddingVertical: 14 },
+  memberSearchWrap: { paddingHorizontal: 12, paddingTop: 10, paddingBottom: 4 },
+  memberSearchEmpty: { fontFamily: 'Roboto-Regular', fontSize: 13, textAlign: 'center', paddingVertical: 16 },
   gSectionLabel: { fontFamily: 'Roboto-Medium', fontSize: 11, letterSpacing: 0.8, marginTop: 16, marginBottom: 4, paddingHorizontal: 22 },
   rowDivider: { height: StyleSheet.hairlineWidth, marginLeft: 62 },
 

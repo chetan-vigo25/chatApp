@@ -29,6 +29,7 @@ import {
 // peer's OWN profile name (not my saved name, their @username or a "+").
 import PersonAvatar from '../../components/GroupSenderAvatar';
 import AppImage from '../../components/AppImage';
+import { isChatLocked } from '../../services/chatLockStore';
 
 const STATUS_KEY = '__my_status__';
 // Longest the picker holds its list waiting for the "Frequently contacted"
@@ -184,6 +185,8 @@ export default function ShareInboxScreen({ navigation, route }) {
     const slotOf = new Map();
     const bySlot = new Map();
     const add = (c) => {
+      // Locked chats (Step 30) are never share targets.
+      if (!c || c.isLocked === true || isChatLocked(c.chatId || c._id)) return;
       const ids = candidateIds(c);
       if (!ids.length) return;
       const known = ids.find((id) => slotOf.has(id));

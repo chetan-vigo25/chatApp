@@ -12,7 +12,9 @@ import Login from "../screens/Login";
 import LoginEmail from "../screens/LoginEmail";
 import Otp from "../screens/Otp";
 import AccountStatus from "../screens/AccountStatus";
-import ChatScreen from "../screens/chats/ChatScreen";
+// Step 29: the ChatScreen route goes through the chat-lock gate (one check
+// in front of every way into a conversation).
+import ChatLockGate from "../screens/chats/ChatLockGate";
 import Test from "../screens/Test";
 import Term from "../screens/Term";
 import Privacy from "../screens/Privacy";
@@ -43,6 +45,8 @@ import DeletedChatsSelector from "../screens/profiles/DeletedChatsSelector";
 import ChatMedia from "../screens/chats/ChatMedia";
 import AddNewContact from "../screens/chats/AddNewContact";
 import ArchivedChats from "../screens/chats/ArchivedChats";
+import LockedChats from "../screens/chats/LockedChats";
+import ChatLockSettings from "../screens/chats/ChatLockSettings";
 import StatusScreen from "../screens/presence/StatusScreen";
 import ContactsPresenceScreen from "../screens/presence/ContactsPresenceScreen";
 import SessionsScreen from "../screens/presence/SessionsScreen";
@@ -65,6 +69,7 @@ import ShareInboxScreen from "../screens/chats/ShareInboxScreen";
 import ChooseLanguage from "../screens/profiles/ChooseLanguage";
 import StorageDataSettings from "../screens/profiles/StorageDataSettings";
 import ChatAutoDownload from "../screens/profiles/ChatAutoDownload";
+import ChatMediaGallery from "../screens/chats/ChatMediaGallery";
 import ShareIntentGate from "../share/ShareIntentGate";
 
 import BottomTabNavigator from "./BottomTabNavigator";
@@ -158,7 +163,7 @@ export default function RootNavigator() {
               brings in an opaque card, so nothing blends. */}
           <Stack.Screen
             name="ChatScreen"
-            component={ChatScreen}
+            component={ChatLockGate}
             options={{
               cardStyleInterpolator: CardStyleInterpolators.forHorizontalIOS,
               transitionSpec: {
@@ -188,6 +193,7 @@ export default function RootNavigator() {
           <Stack.Screen name="ChooseLanguage" component={ChooseLanguage} />
           <Stack.Screen name="StorageDataSettings" component={StorageDataSettings} />
           <Stack.Screen name="ChatAutoDownload" component={ChatAutoDownload} />
+          <Stack.Screen name="ChatMediaGallery" component={ChatMediaGallery} />
           <Stack.Screen name="PrivacyAccount" component={PrivacyAccount} />
           <Stack.Screen name="BlockedContacts" component={BlockedContacts} />
           <Stack.Screen name="DeleteAccount" component={DeleteAccount} />
@@ -205,6 +211,8 @@ export default function RootNavigator() {
             options={{ gestureEnabled: false }}
           />
           <Stack.Screen name="ArchivedChats" component={ArchivedChats} />
+          <Stack.Screen name="LockedChats" component={LockedChats} />
+          <Stack.Screen name="ChatLockSettings" component={ChatLockSettings} />
           <Stack.Screen name="AddNewContact" component={AddNewContact} />
           <Stack.Screen name="StatusScreen" component={StatusScreen} />
           <Stack.Screen name="ContactsPresenceScreen" component={ContactsPresenceScreen} />

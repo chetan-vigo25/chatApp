@@ -89,6 +89,30 @@ export const isTruthyString = (value) => {
  * Returns null when the payload carries no chat to attribute the notification to
  * (routing-only / contentless) — callers must skip rendering in that case.
  */
+// Chat lock (Step 30): a locked chat's notification shows NO name, photo,
+// number or text. The server already sends senderName 'Locked chat' + "New
+// message" with data.isLockedChat = 'true', but it still carries senderId —
+// so nothing may resolve a saved name from it. Applied to the built model.
+export const LOCKED_CHAT_TITLE = 'Locked chat';
+export const LOCKED_CHAT_BODY = 'New message';
+export const isLockedChatPush = (data) => String(data?.isLockedChat ?? '') === 'true';
+export const toLockedChatModel = (model) => ({
+  ...model,
+  isLockedChat: true,
+  senderName: LOCKED_CHAT_TITLE,
+  senderMobile: null,
+  senderUserName: null,
+  senderHideContact: true,
+  avatar: null,
+  chatName: undefined,
+  chatAvatar: undefined,
+  groupName: '',
+  groupAvatar: null,
+  title: LOCKED_CHAT_TITLE,
+  body: LOCKED_CHAT_BODY,
+  lineBody: LOCKED_CHAT_BODY,
+});
+
 export const buildNotificationModel = (raw = {}) => {
   // Unwrap an FCM remoteMessage; fall back to treating `raw` as the payload.
   const notification = raw?.notification || raw?.notificationData?.notification || null;

@@ -53,6 +53,22 @@ export const searchAllChats = async (payload) => {
   };
 };
 
+// One page of a chat's gallery (Step 27): message:search with type
+// media | document | link, `counts` on a first page. payload from
+// utils/mediaGallery.buildGalleryPayload.
+export const fetchGalleryPage = async (payload) => {
+  const res = await emitWithAck('message:search', payload);
+  if (!res.ok) return res;
+  const d = res.data || {};
+  return {
+    ok: true,
+    results: Array.isArray(d.results) ? d.results : [],
+    hasMore: Boolean(d.hasMore) && Boolean(d.nextBefore),
+    nextBefore: d.nextBefore || null,
+    counts: d.counts || null,
+  };
+};
+
 // First message at or after `date` (start of that local day).
 // → { ok:true, message: { messageId, seq, createdAt } | null } | { ok:false, … }
 export const messageAtDate = async ({ chatId, date }) => {
@@ -70,4 +86,4 @@ export const messageAtDate = async ({ chatId, date }) => {
   };
 };
 
-export default { searchChatMessages, searchAllChats, messageAtDate };
+export default { searchChatMessages, searchAllChats, messageAtDate, fetchGalleryPage };

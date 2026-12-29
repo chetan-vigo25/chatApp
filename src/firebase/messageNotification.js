@@ -113,13 +113,15 @@ const displayGroupedMessageUnlocked = async (notifee, chatId, data) => {
   // The push carries the sender's SELF-SET account name as a fallback; the name
   // actually shown must follow the device's address book: saved name → number →
   // push name. Runs headless on a killed app, so load the index explicitly.
-  await loadContactNames().catch(() => {});
+  // Chat lock (Step 30): no saved-name lookup, no group name, no text.
+  const locked = data?.isLockedChat === true || String(data?.isLockedChat ?? '') === 'true';
+  if (!locked) await loadContactNames().catch(() => {});
   const serverSenderName = data?.senderName || data?.senderFullName || data?.name || data?.title || '';
   // Contact privacy. FCM data values are always STRINGS, so the flag arrives as
   // 'true'/'false' (or absent) and must be compared as text — `Boolean('false')`
   // is true and would hide the number for everyone.
   const senderHidesContact = String(data?.senderHideContact ?? '') === 'true';
-  const senderName = resolveCanonicalName({
+  const senderName = locked ? 'Locked chat' : resolveCanonicalName({
     userId: data?.senderId,
     phone: data?.senderMobile || data?.mobileNumber || null,
     pushName: serverSenderName,
@@ -132,13 +134,15 @@ const displayGroupedMessageUnlocked = async (notifee, chatId, data) => {
   });
   // Prefer the un-prefixed per-line preview (`lineBody`); MessagingStyle attaches
   // the sender to each line itself, so the "Sender: " prefix must not be doubled.
-  const text = data?.lineBody || data?.body || data?.message || data?.text || data?.content || '';
+  const text = locked ? 'New message'
+    : (data?.lineBody || data?.body || data?.message || data?.text || data?.content || '');
   if (!text) return false;
   const timestamp = Number(data?.timestamp || data?.sentAt || Date.now()) || Date.now();
   const senderId = String(data?.senderId || senderName);
 
   // Accumulate this message into the chat's recent-message list.
-  const prior = await loadMessages(chatId);
+  // A locked chat keeps no earlier preview lines either (they may predate the lock).
+  const prior = locked ? [] : await loadMessages(chatId);
   prior.push({ text, timestamp, senderName, senderId, ...(data?.messageId ? { messageId: String(data.messageId) } : {}) });
   const msgs = prior.slice(-MAX_LINES);
   await saveMessages(chatId, msgs);
@@ -159,7 +163,7 @@ const displayGroupedMessageUnlocked = async (notifee, chatId, data) => {
   // as "@sender". The local chat row already knows the group's name, so use it
   // whenever the payload leaves it out. Headless-safe: SQLite is available in
   // the background handler.
-  let groupTitle = data?.groupName || data?.chatName || '';
+  let groupTitle = locked ? 'Locked chat' : (data?.groupName || data?.chatName || '');
   if (isGroup && !groupTitle) {
     try {
       const ChatDatabase = require('../services/ChatDatabase').default || require('../services/ChatDatabase');
@@ -188,8 +192,8 @@ const displayGroupedMessageUnlocked = async (notifee, chatId, data) => {
         style: {
           type: AndroidStyle.MESSAGING,
           person: { name: 'You' }, // the receiver (this device)
-          group: isGroup,
-          ...(isGroup && data?.groupName ? { title: data.groupName } : {}),
+          group: isGroup && !locked,
+          ...(isGroup && !locked && data?.groupName ? { title: data.groupName } : {}),
           messages: msgs.map((m) => ({
             text: m.text,
             timestamp: m.timestamp,

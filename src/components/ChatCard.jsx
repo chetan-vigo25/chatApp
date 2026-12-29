@@ -37,6 +37,9 @@ const ChatCard = ({
   renderMessageStatus,
   isSelected = false,
   statusInfo = null,
+  // Step 30: a locked chat shown without the fingerprint — name + "Locked
+  // chat" only: no preview, typing, draft, reaction line or tick.
+  lockedPreview = false,
 }) => {
   const scale = useRef(new Animated.Value(1)).current;
   // Canonical name resolution — the row re-renders by itself when the address
@@ -57,16 +60,16 @@ const ChatCard = ({
   };
 
   const hasUnread = Number(item?.unreadCount || 0) > 0;
-  const isTyping = item?.realtime?.typing?.isTyping;
-  const isLastMsgDeleted = item?.lastMessageDisplay?.isDeleted || item?.lastMessage?.isDeleted;
+  const isTyping = !lockedPreview && item?.realtime?.typing?.isTyping;
+  const isLastMsgDeleted = !lockedPreview && (item?.lastMessageDisplay?.isDeleted || item?.lastMessage?.isDeleted);
   // Unsent composer text (WhatsApp-style). Replaces the last-message preview
   // until it is sent or erased; "typing…" from the peer still wins.
   const draftText = useChatDraft(item?.chatId || item?._id);
-  const showDraft = Boolean(draftText) && !isTyping;
+  const showDraft = !lockedPreview && Boolean(draftText) && !isTyping;
   const isGroupRow = Boolean(item?.chatType === 'group' || item?.isGroup);
   // Reaction line (WhatsApp-style): below typing and draft, above the last
   // message; gone once a newer message lands. utils/chatListReaction.
-  const lastReaction = (!isTyping && !showDraft) ? activeLastReaction(item) : null;
+  const lastReaction = (!lockedPreview && !isTyping && !showDraft) ? activeLastReaction(item) : null;
   const reactionText = lastReaction
     ? reactionLineText({
         lastReaction,
@@ -118,14 +121,14 @@ const ChatCard = ({
     isOwn: display?.isOwn,
     // Media labels, call summaries and system notices are OUR words, not the
     // sender's. Typing and deleted rows are placeholders. None get translated.
-    enabled: Boolean(display?.translatable) && !isTyping && !isLastMsgDeleted,
+    enabled: !lockedPreview && Boolean(display?.translatable) && !isTyping && !isLastMsgDeleted,
   });
-  const summaryText = translatedBody
+  const summaryText = lockedPreview ? 'Locked chat' : translatedBody
     ? `${display?.prefixText || ''}${translatedBody}${display?.suffixText || ''}`.trim()
     : getLastMessageText(item);
   // Media-type icon: drawn as a vector icon between the tick and the text; the
   // emoji marker is stripped from the string so it is not drawn twice.
-  const typeIconName = (!isTyping && !showDraft && !showReaction && !isLastMsgDeleted)
+  const typeIconName = (!lockedPreview && !isTyping && !showDraft && !showReaction && !isLastMsgDeleted)
     ? iconNameForEmoji(display?.icon, display?.body || display?.text)
     : null;
   const previewSource = typeIconName ? stripPreviewEmoji(summaryText, display?.icon) : summaryText;
@@ -319,7 +322,7 @@ const ChatCard = ({
             {/* Row 2: Preview + Meta */}
             <View style={styles.bottomRow}>
               <View style={styles.previewWrap}>
-                {!isTyping && !showDraft && !showReaction && !isLastMsgDeleted && renderMessageStatus(item)}
+                {!lockedPreview && !isTyping && !showDraft && !showReaction && !isLastMsgDeleted && renderMessageStatus(item)}
                 {typeIconName ? (
                   <MessageTypeIcon
                     name={typeIconName}

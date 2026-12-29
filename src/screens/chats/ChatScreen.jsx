@@ -5016,6 +5016,25 @@ export default function ChatScreen({ navigation, route }) {
     })();
   }, [focusParamId, focusParamSeq, activeChatId, isLoadingInitial, jumpToMessage, startPendingFocus, showFocusNotFound, navigation]);
 
+  // Route param `openSearch` (Step 28: the Search button on contact / group
+  // info): open this chat's search bar once, then clear the param.
+  const openSearchParam = route?.params?.openSearch ? String(route.params.openSearch) : null;
+  const openSearchHandledRef = useRef(null);
+  const searchInputRef = useRef(null);
+  useEffect(() => {
+    if (!openSearchParam || !activeChatId) return;
+    if (openSearchHandledRef.current === openSearchParam) return;
+    openSearchHandledRef.current = openSearchParam;
+    try { navigation.setParams({ openSearch: undefined }); } catch {}
+    setShowMenu(false);
+    setShowSearchBar(true);
+    // Coming back from an info screen the composer can take the focus during
+    // the transition: hand it to the search box once the screen has settled.
+    // (No cleanup: clearing the param re-runs this effect, and that must not
+    // cancel the focus.)
+    setTimeout(() => { try { searchInputRef.current?.focus(); } catch {} }, 450);
+  }, [openSearchParam, activeChatId, navigation]);
+
   // ── In-chat search (server) + Go to date ────────────────────────────────
   // Results are their own list (useChatSearch) — the chat's `messages` are never
   // replaced. Picking a result jumps the chat to it like open-at-message.
@@ -9520,6 +9539,7 @@ export default function ChatScreen({ navigation, route }) {
               }}
               returnKeyType="search"
               autoFocus
+              inputRef={searchInputRef}
             />
             
             {!searchListOpen && searchPos >= 0 && chatSearch.rows.length > 0 && (

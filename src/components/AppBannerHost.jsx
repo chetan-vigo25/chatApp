@@ -24,6 +24,7 @@ import { claimNotification, markNotified, releaseNotification, wasNotified } fro
 import { displayGroupedMessage, isMessageGroupingAvailable } from '../firebase/messageNotification';
 import { translateNotificationBody } from './Translate';
 import AppImage from './AppImage';
+import { isChatLocked } from '../services/chatLockStore';
 
 // Preload the notification sound once at module level
 // Fallback only — the banner plays the DEVICE DEFAULT notification tone
@@ -471,6 +472,27 @@ export default function WhatsAppBannerHost() {
       return;
     }
 
+    // ── Chat lock (Step 30) ─────────────────────────────────────────────
+    // A locked chat's banner is "Locked chat / New message": no name, photo,
+    // group name or text, and no saved-name lookup. The real names are kept
+    // aside (never rendered) only so a tap still opens the right chat.
+    const lockedChat = isChatLocked(item.chatId) || isChatLocked(item.groupId);
+    if (lockedChat) {
+      item._nav = {
+        groupName: item.groupName, title: item.title, senderName: item.senderName, avatarUrl: item.avatarUrl,
+      };
+      Object.assign(item, {
+        isLockedChat: true,
+        senderName: 'Locked chat',
+        title: 'Locked chat',
+        body: 'New message',
+        lineBody: 'New message',
+        avatarUrl: null,
+        groupName: '',
+        groupAvatar: null,
+      });
+    }
+
     // ── Display-name resolution (matches the chat list AND the OS push) ─────
     // The sender is shown exactly as THIS DEVICE knows them, applying the
     // product rule:
@@ -484,7 +506,7 @@ export default function WhatsAppBannerHost() {
     // around the translated text.
     let groupSenderName = null;
 
-    try {
+    if (!lockedChat) try {
       const local = (item.senderId || item.senderMobile)
         ? await ContactDatabase.getContactDisplay({ userId: item.senderId, phone: item.senderMobile })
         : null;
@@ -544,7 +566,7 @@ export default function WhatsAppBannerHost() {
     //
     // Bounded by a deadline, so a slow translation can never delay the banner;
     // it just shows the original instead.
-    try {
+    if (!lockedChat) try {
       const translated = await translateNotificationBody(item.lineBody, {
         messageType: item.messageType,
       });
@@ -611,11 +633,11 @@ export default function WhatsAppBannerHost() {
             chatType: 'group',
             isGroup: true,
             groupId: current.groupId || current.chatId,
-            chatName: current.groupName || current.title || 'Group',
+            chatName: current._nav?.groupName || current._nav?.title || current.groupName || current.title || 'Group',
             chatAvatar: current.groupAvatar || null,
             group: {
               _id: current.groupId || current.chatId,
-              name: current.groupName || current.title || 'Group',
+              name: current._nav?.groupName || current._nav?.title || current.groupName || current.title || 'Group',
               avatar: current.groupAvatar || null,
             },
           },
@@ -626,8 +648,8 @@ export default function WhatsAppBannerHost() {
           chatId: current.chatId,
           user: {
             _id: current.senderId,
-            fullName: current.senderName,
-            profileImage: current.avatarUrl || null,
+            fullName: current._nav?.senderName || current.senderName,
+            profileImage: current._nav?.avatarUrl || current.avatarUrl || null,
           },
         });
       }

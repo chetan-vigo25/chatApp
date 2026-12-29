@@ -11,7 +11,8 @@ import { displayGroupedMessage, isMessageGroupingAvailable, clearMessageNotifica
 import { isPushForUser, ACTION_REPLY, ACTION_MARK_READ } from '../utils/messagePushPolicy';
 import { handleMessageNotificationAction } from './messageNotificationActions';
 import { syncAppBadge } from './appBadge';
-import { buildNotificationModel } from './notificationModel';
+import { buildNotificationModel, isLockedChatPush, toLockedChatModel } from './notificationModel';
+import { isChatLockedCached } from '../services/chatLockStore';
 import { claimNotification } from './notificationDedupe';
 // Guarantees the Firebase [DEFAULT] app exists before any messaging() call.
 // Without this, a build whose native auto-init didn't run throws
@@ -777,13 +778,23 @@ const showLocalNotification = async (remoteMessage) => {
 
   // Resolve content through the SHARED notification builder so the OS push and
   // the in-app banner derive title/body/preview from one source (identical text).
-  const model = buildNotificationModel(remoteMessage);
+  let model = buildNotificationModel(remoteMessage);
 
   // Contentless / routing-only payloads (no chat to attribute, or no preview)
   // must NOT produce a notification — that is the spurious generic "New Message"
   // duplicate. The real message is shown either by the OS (notification payload)
   // or by a content-bearing one.
   if (!model || (!model.title && !model.body)) return;
+
+  // Chat lock (Step 30): flag from the server, or this device's own lock list
+  // (cached per account, so a killed app's handler knows it too).
+  let lockedChat = isLockedChatPush(data);
+  if (!lockedChat) {
+    try {
+      lockedChat = await isChatLockedCached(model.chatId) || (data?.groupId ? await isChatLockedCached(data.groupId) : false);
+    } catch (_) { lockedChat = false; }
+  }
+  if (lockedChat) model = toLockedChatModel(model);
 
   // ── Translated body ────────────────────────────────────────────────────────
   //
@@ -800,7 +811,7 @@ const showLocalNotification = async (remoteMessage) => {
   // deadline and the notification shows the original — never a delay, never a
   // failure. Making push translation reliable needs more than this; see
   // docs/APP_LANGUAGE_GUIDE.md.
-  try {
+  if (!lockedChat) try {
     const translated = await translateNotificationBody(model.lineBody, {
       messageType: model.messageType,
     });
@@ -943,6 +954,8 @@ export const dismissDeletedMessageNotification = async (chatId, deletedMessageId
 // a delivered iOS notification cannot be edited).
 export const refreshEditedMessageNotification = async (chatId, messageId, newText) => {
   if (Platform.OS !== 'android') return;
+  // A locked chat's lines say "New message" — an edit must not put text back.
+  try { if (await isChatLockedCached(chatId)) return; } catch (_) { /* */ }
   try { await updateMessageInNotification(chatId, messageId, newText); } catch (_) { /* */ }
 };
 
