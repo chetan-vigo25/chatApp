@@ -98,6 +98,42 @@ export const resolveStatusContent = (status) => {
   };
 };
 
+/**
+ * Step 24: the chat-side status reply card reads a SNAPSHOT (msg.statusPreview:
+ * { mediaType, mediaUrl, thumbnailUrl, text, backgroundColor, mimeType?,
+ * fileName? … }), not a status. Same type rules as the viewer, so an audio,
+ * document or GIF status no longer shows up as "Text status".
+ * Returns { kind: 'text'|'image'|'gif'|'video'|'audio'|'document'|'link'|'unknown',
+ *           thumbUrl, fileName, mimeType }.
+ * A snapshot with no type at all is a (legacy) text status.
+ */
+export const resolveStatusPreviewKind = (preview) => {
+  const p = (preview && typeof preview === 'object') ? preview : {};
+  const rawType = str(p.mediaType || p.type).toLowerCase();
+  const mimeType = p.mimeType || p.mediaMeta?.mimeType || null;
+  const fileName = str(p.fileName || p.originalName || p.mediaMeta?.originalName || '') || null;
+  if (!rawType && !mimeType) {
+    return { kind: 'text', thumbUrl: null, fileName: null, mimeType: null };
+  }
+  const c = resolveStatusContent({
+    mediaType: rawType || null,
+    mediaUrl: p.mediaUrl || null,
+    thumbnailUrl: p.thumbnailUrl || null,
+    mimeType,
+    fileName,
+    textContent: p.text || null,
+  });
+  const kind = c.isGif ? 'gif' : c.kind;
+  // Only pictures go in the thumbnail box: never an .mp3/.pdf link as an image.
+  const visual = kind === 'image' || kind === 'gif' || kind === 'video';
+  return {
+    kind,
+    thumbUrl: visual ? (p.thumbnailUrl || (kind !== 'video' ? p.mediaUrl : null) || null) : null,
+    fileName: c.fileName,
+    mimeType: c.mimeType,
+  };
+};
+
 export const formatStatusFileSize = (bytes) => {
   const n = Number(bytes);
   if (!Number.isFinite(n) || n <= 0) return '';
@@ -159,6 +195,6 @@ export const statusRingCounts = (statuses, isViewed) => {
 };
 
 export default {
-  statusRingCounts,
+  statusRingCounts, resolveStatusPreviewKind,
   resolveStatusContent, formatStatusFileSize, statusFileLabel, expandStatusSlides, statusSlideCount,
 };

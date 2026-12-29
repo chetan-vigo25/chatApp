@@ -15,7 +15,7 @@ export default function useStatusAudience(initialVisibility = 'contacts', { enab
   const [closeFriendsLoaded, setCloseFriendsLoaded] = useState(false);
   const loadedRef = useRef(false);
   const mountedRef = useRef(true);
-  useEffect(() => () => { mountedRef.current = false; }, []);
+  useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false; }; }, []);
 
   // `enabled` lets a screen defer the GET until its sheet is first opened.
   // The result is kept even if the sheet closes before it lands.

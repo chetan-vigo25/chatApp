@@ -3175,6 +3175,15 @@ const searchMessages = async (chatId, query, limit = 50) => {
   return rows.map(rowToMsg);
 };
 
+// Offline global search (chat list): text match across every chat, newest
+// first. Read-only; callers filter clears / types / dates.
+const searchAllMessages = async (query, limit = 200) => {
+  if (!query) return [];
+  const db = await getDB();
+  const rows = await db.getAllAsync(`SELECT * FROM messages WHERE text LIKE $q AND is_deleted = 0 ORDER BY timestamp DESC LIMIT $l`, { $q: `%${query}%`, $l: limit });
+  return rows.map(rowToMsg);
+};
+
 // Most recent self-set name a user SENT messages under (sender_name), skipping
 // "@handle" redactions — the avatar letter's fallback when the profile API
 // hides the name (peer turned on "hide contact"). See peerProfileNameStore.
@@ -4960,7 +4969,7 @@ export default {
   getFrequentChatIds,
   applyMediaAttached,
   getDB, upsertMessage, upsertMessages, acknowledgeMessage, updateMessageStatus, clearScheduleData, getPendingScheduledRows,
-  loadMessages, loadMessagesWithReplies, getMessage, messageExists, findTempRowByContent, findPendingRowByMediaId, getLatestMessage, getLatestSenderName, patchCallDetails, getLatestSeq, getRecentSeqHole, getOldestSeq, isHistoryFullyLoaded, setHistoryFullyLoaded, getAllChatIds, getChatActivityMap, getOldestMessageTimestamp, getMessageCount, searchMessages, getClearedAt, getClearedAtSync,
+  loadMessages, loadMessagesWithReplies, getMessage, messageExists, findTempRowByContent, findPendingRowByMediaId, getLatestMessage, getLatestSenderName, patchCallDetails, getLatestSeq, getRecentSeqHole, getOldestSeq, isHistoryFullyLoaded, setHistoryFullyLoaded, getAllChatIds, getChatActivityMap, getOldestMessageTimestamp, getMessageCount, searchMessages, searchAllMessages, getClearedAt, getClearedAtSync,
   markMessageDeleted, deleteMessageForMe, restoreDeletedMessage, clearChat, deduplicateChat,
   registerDeletedForMe, isDeletedForMe, ensureDeletedForMeLoaded,
   updateReactions, updateMessageEdit, updateMessageViewOnce, updateMessageMediaUrl, setMessageLocalUri, updateGroupMessageTracking, applyGroupReceipt, bulkUpdateStatus,

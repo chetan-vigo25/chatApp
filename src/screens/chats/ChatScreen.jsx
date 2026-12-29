@@ -79,6 +79,11 @@ import AttachmentSheet from '../../components/AttachmentSheet';
 import MentionSuggestions, { useMentions } from '../../components/MentionInput';
 import ReplyPreviewBox from '../../components/ReplyPreviewBox';
 import ScheduleTimePicker from '../../components/ScheduleTimePicker';
+import DatePickerSheet from '../../components/DatePickerSheet';
+import { SearchFilterChips, SearchResultsList } from '../../components/ChatSearchPanel';
+import useChatSearch from '../../hooks/useChatSearch';
+import { messageAtDate } from '../../services/chatSearchService';
+import { resolveDateFilter } from '../../utils/chatSearch';
 import ReplyBubble from '../../components/ReplyBubble';
 import MessageTicks, { TICK_SIZE } from '../../components/MessageTicks';
 import StatusReplyPreview from '../../components/StatusReplyPreview';
@@ -138,6 +143,15 @@ const FOCUS_RENDER_WAIT_MS = 4000;
 // jumps to a better estimate), at most this many steps.
 const SCROLL_WALK_STEP_MS = 250;
 const SCROLL_WALK_MAX_STEPS = 30;
+// Focus window (see focusAnchorId): used when the target is this far back;
+// keeps this many newer rows above it; grows by FOCUS_EXPAND_ROWS whenever the
+// user scrolls within FOCUS_EXPAND_AT_PX of its newest edge.
+const FOCUS_WINDOW_MIN_INDEX = 30;
+const FOCUS_NEWER_ROWS = 10;
+const FOCUS_EXPAND_ROWS = 60;
+const FOCUS_EXPAND_AT_PX = 600;
+const LIVE_MVCP = { minIndexForVisible: 0, autoscrollToTopThreshold: 5 };
+const FOCUS_MVCP = { minIndexForVisible: 0 };
 const BUBBLE_MAX_PX = 560; // tablet cap for a message bubble
 const MEDIA_BUBBLE_MAX_PX = 480;
 
@@ -1306,7 +1320,7 @@ const ChatMenuItem = ({
     ? '#E06A6A1F'
     : (isDark ? 'rgba(255,255,255,0.10)' : 'rgba(0,0,0,0.06)');
   return (
-    <TouchableOpacity onPress={onPress} activeOpacity={0.65} style={chatMenuStyles.menuItem}>
+    <TouchableOpacity onPress={onPress} activeOpacity={0.65} style={chatMenuStyles.menuItem} accessibilityRole="menuitem" accessibilityLabel={label}>
       {icon ? (
         <View style={[chatMenuStyles.menuItemIcon, { backgroundColor: disc }]}>
           <Icon name={icon} size={17} color={glyph} />
@@ -1780,6 +1794,26 @@ export default function ChatScreen({ navigation, route }) {
   }), [insets.bottom]);
   const [isAtTop, setIsAtTop] = useState(false);
   const [isAtLatest, setIsAtLatest] = useState(true);
+  // FOCUS WINDOW. Jumping to a row ~1000+ rows back used to take 10–40 s: with
+  // no getItemLayout a FlatList's content only reaches its highest MEASURED
+  // row, so every jump could advance just one render window. Instead the list
+  // shows `messages` from this anchor row (a few rows newer than the target)
+  // down to the oldest: the target lands within the first screens. `messages`
+  // itself stays whole and live. Scrolling toward the newest grows the window
+  // (maintainVisibleContentPosition keeps the view still); "scroll to latest"
+  // or sending a message drops it.
+  const [focusAnchorId, setFocusAnchorId] = useState(null);
+  const focusAnchorRef = useRef(null);
+  focusAnchorRef.current = focusAnchorId;
+  const expandFocusRef = useRef(null);
+  // The window grows only after the USER scrolls: onStartReached / offset 0
+  // also fire while the jump itself is settling, which used to grow it back
+  // to hundreds of rows before the target was reached.
+  const focusUserScrolledRef = useRef(false);
+  // One growth step at a time: the next waits until maintainVisibleContentPosition
+  // has shifted the view away from the edge (or a timeout) — back-to-back
+  // prepends during one fling used to jump the view forward.
+  const focusExpandPendingRef = useRef(0);
   const [showSearchBar, setShowSearchBar] = useState(false);
   const [showMenu, setShowMenu] = useState(false);
   // Manual "load older messages" spinner for the 3-dots menu action.
@@ -4385,8 +4419,13 @@ export default function ChatScreen({ navigation, route }) {
   const handleScroll = (event) => {
     const { contentOffset, contentSize, layoutMeasurement } = event.nativeEvent;
     const offsetY = Math.max(0, contentOffset?.y || 0);
+    walkProbeRef.current.offset = offsetY;
+    walkProbeRef.current.viewH = layoutMeasurement?.height || walkProbeRef.current.viewH;
     const maxOffset = Math.max(0, (contentSize?.height || 0) - (layoutMeasurement?.height || 0));
-    const nearLatest = offsetY <= 80;
+    // In a focus window offset 0 is NOT the newest message.
+    const nearLatest = offsetY <= 80 && !focusAnchorRef.current;
+    // Growth itself waits for the scroll to come to rest (focusExpandIfIdle).
+    if (focusAnchorRef.current && offsetY > FOCUS_EXPAND_AT_PX) focusExpandPendingRef.current = 0;
     const nearOldest = maxOffset > 0 ? (maxOffset - offsetY) <= 60 : true;
     const shouldShowScroll = !nearLatest;
     const prev = lastScrollStateRef.current;
@@ -4413,13 +4452,24 @@ export default function ChatScreen({ navigation, route }) {
 
   const handleScrollBeginDrag = useCallback(() => {
     isUserScrollingRef.current = true;
+    if (focusAnchorRef.current) focusUserScrolledRef.current = true;
     showStickyDateBadge();
   }, [showStickyDateBadge]);
 
+  // Grow the focus window only while the list is at rest near its newest edge:
+  // Android's fling overscroller overwrites the position correction
+  // (maintainVisibleContentPosition) made mid-momentum, which jumped the view.
+  const focusExpandIfIdle = useCallback(() => {
+    if (!focusAnchorRef.current || isUserScrollingRef.current) return;
+    if ((walkProbeRef.current.offset || 0) > FOCUS_EXPAND_AT_PX) return;
+    expandFocusRef.current?.();
+  }, []);
   const handleScrollEndDrag = useCallback(() => {
     isUserScrollingRef.current = false;
     hideStickyDateBadge(950);
-  }, [hideStickyDateBadge]);
+    // No momentum after the drag → at rest now.
+    if (focusAnchorRef.current) setTimeout(focusExpandIfIdle, 160);
+  }, [hideStickyDateBadge, focusExpandIfIdle]);
 
   const handleMomentumScrollBegin = useCallback(() => {
     isUserScrollingRef.current = true;
@@ -4429,16 +4479,38 @@ export default function ChatScreen({ navigation, route }) {
   const handleMomentumScrollEnd = useCallback(() => {
     isUserScrollingRef.current = false;
     hideStickyDateBadge(950);
-  }, [hideStickyDateBadge]);
+    if (focusAnchorRef.current) setTimeout(focusExpandIfIdle, 60);
+  }, [hideStickyDateBadge, focusExpandIfIdle]);
 
   const handleScrollToLatest = () => {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-    flatListRef?.current?.scrollToOffset?.({ offset: 0, animated: true });
+    if (focusAnchorRef.current) {
+      // Leave the focus window: whole list, then the newest row (no animation
+      // across the rows that were just put back).
+      focusAnchorRef.current = null;
+      setFocusAnchorId(null);
+      requestAnimationFrame(() => flatListRef?.current?.scrollToOffset?.({ offset: 0, animated: false }));
+      setTimeout(() => flatListRef?.current?.scrollToOffset?.({ offset: 0, animated: false }), 120);
+    } else {
+      flatListRef?.current?.scrollToOffset?.({ offset: 0, animated: true });
+    }
     setNewMessagesCount(0);
   };
 
   const onViewableItemsChanged = useRef(({ viewableItems }) => {
     const list = viewableItems || [];
+    {
+      // Visible index range for the far-row scroll walk (scrollToRowReliably).
+      let vMin = -1; let vMax = -1;
+      for (let i = 0; i < list.length; i += 1) {
+        const ix = list[i]?.index;
+        if (typeof ix !== 'number') continue;
+        if (vMin < 0 || ix < vMin) vMin = ix;
+        if (ix > vMax) vMax = ix;
+      }
+      const probe = walkProbeRef.current;
+      probe.vMin = vMin; probe.vMax = vMax; probe.at = Date.now();
+    }
     const visibleIds = [];
     const nextVisibleMap = {};
 
@@ -4771,41 +4843,91 @@ export default function ChatScreen({ navigation, route }) {
   // last attempt reached the row.
   const scrollFailRef = useRef({ index: -1, at: 0 });
   const scrollWalkTimerRef = useRef(null);
-  // True while walking to a far row: the list renders bigger batches so the
-  // walk takes ~1-2 s instead of ~10 s (10 rows / 50 ms is the normal pace).
+  // True while walking to a far row: the list renders a little faster. Kept
+  // modest — 150-row batches made every walk step a ~1.4 s JS stall.
   const [scrollWalkBoost, setScrollWalkBoost] = useState(false);
-  // Scroll to a row that may be hundreds of unmeasured rows away: retry every
-  // SCROLL_WALK_STEP_MS (each failed try jumps to a better estimate and renders
-  // rows there) until a try succeeds, then one settle pass. The row is looked
-  // up by id on EVERY try: the list can change while walking (a refresh adds
-  // or drops rows), and a stale index scrolls to the wrong message.
+  // Where the list is right now, for the walk's relative jumps: scroll offset +
+  // viewport height (handleScroll) and the visible index range
+  // (onViewableItemsChanged, with the time it last changed).
+  const walkProbeRef = useRef({ offset: 0, viewH: 0, vMin: -1, vMax: -1, at: 0 });
+  // True while a walk owns the scrolling: onScrollToIndexFailed must not jump
+  // to its global estimate then (it would undo the walk's correction).
+  const scrollWalkActiveRef = useRef(false);
+  // Scroll to a row that may be hundreds of unmeasured rows away.
+  //  1. scrollToIndex — works at once when the row is already measured.
+  //  2. Otherwise jump to the global estimate (average row height × index).
+  //  3. Then correct RELATIVE to what is on screen: visible index range and the
+  //     real local row height (viewport ÷ visible rows) give the distance to
+  //     the target; 2–3 hops land on it, instead of ~15 global re-estimates.
+  //  4. Target visible → centre it (it is measured now), settle, done.
+  // The row is looked up by id on EVERY step: the list can change mid-walk.
   const scrollToRowReliably = useCallback((rowId, onDone) => {
     if (scrollWalkTimerRef.current) clearTimeout(scrollWalkTimerRef.current);
     const indexOf = () => (messagesRef.current || []).findIndex((m) => (
       sameId(m.serverMessageId, rowId) || sameId(m.id, rowId) || sameId(m.tempId, rowId) ||
       sameId(m.clientMessageId, rowId) || sameId(m.messageId, rowId)
     ));
-    let step = 0;
-    const attempt = () => {
-      const index = indexOf();
-      if (index < 0) { scrollWalkTimerRef.current = null; setScrollWalkBoost(false); return; }
-      const before = scrollFailRef.current.at;
-      try { flatListRef.current?.scrollToIndex({ index, animated: false, viewPosition: 0.5 }); } catch {}
-      step += 1;
+    const list = () => flatListRef.current;
+    const center = (index) => {
+      try { list()?.scrollToIndex({ index, animated: false, viewPosition: 0.5 }); return true; } catch { return false; }
+    };
+    const finish = () => {
+      scrollWalkTimerRef.current = null;
+      scrollWalkActiveRef.current = false;
+      setScrollWalkBoost(false);
+      if (onDone) onDone();
+    };
+    const settle = () => {
+      // One more centring pass once the rows around the target have laid out.
       scrollWalkTimerRef.current = setTimeout(() => {
-        const failed = scrollFailRef.current.index === index && scrollFailRef.current.at !== before;
-        if (failed && step < SCROLL_WALK_MAX_STEPS) { setScrollWalkBoost(true); attempt(); return; }
-        // Reached (or gave up): one settle pass for rows that grew on the way.
-        const finalIndex = indexOf();
-        if (finalIndex >= 0) {
-          try { flatListRef.current?.scrollToIndex({ index: finalIndex, animated: false, viewPosition: 0.5 }); } catch {}
-        }
-        scrollWalkTimerRef.current = null;
-        setScrollWalkBoost(false);
-        if (onDone) onDone();
+        const i = indexOf();
+        if (i >= 0) center(i);
+        finish();
       }, SCROLL_WALK_STEP_MS);
     };
-    attempt();
+    let step = 0;
+    let lastJumpAt = 0;
+    let staleWaits = 0;
+    const next = () => { scrollWalkTimerRef.current = setTimeout(walk, SCROLL_WALK_STEP_MS); };
+    const walk = () => {
+      const index = indexOf();
+      if (index < 0) { scrollWalkTimerRef.current = null; scrollWalkActiveRef.current = false; setScrollWalkBoost(false); return; }
+      step += 1;
+      const p = walkProbeRef.current;
+      if (p.vMin >= 0 && index >= p.vMin && index <= p.vMax) { center(index); settle(); return; }
+      if (step >= SCROLL_WALK_MAX_STEPS) { center(index); finish(); return; }
+      const fresh = p.vMin >= 0 && p.at > lastJumpAt;
+      if (!fresh && staleWaits < 2 && lastJumpAt) { staleWaits += 1; next(); return; }
+      staleWaits = 0;
+      if (p.vMin >= 0 && p.viewH > 0) {
+        const visible = Math.max(1, p.vMax - p.vMin + 1);
+        const rowH = p.viewH / visible;
+        const mid = (p.vMin + p.vMax) / 2;
+        const offset = Math.max(0, p.offset + (index - mid) * rowH);
+        try { list()?.scrollToOffset({ offset, animated: false }); } catch {}
+      } else {
+        const fa = scrollFailRef.current;
+        if (fa.avg > 0) { try { list()?.scrollToOffset({ offset: fa.avg * index, animated: false }); } catch {} }
+      }
+      lastJumpAt = Date.now();
+      next();
+    };
+    // First try: plain scrollToIndex (measured rows land immediately).
+    scrollWalkActiveRef.current = true;
+    const startIndex = indexOf();
+    if (startIndex < 0) { scrollWalkActiveRef.current = false; return; }
+    const before = scrollFailRef.current.at;
+    center(startIndex);
+    scrollWalkTimerRef.current = setTimeout(() => {
+      const failed = scrollFailRef.current.index === startIndex && scrollFailRef.current.at !== before;
+      if (!failed) { settle(); return; }
+      setScrollWalkBoost(true);
+      // Global estimate first; relative hops from there.
+      const fa = scrollFailRef.current;
+      if (fa.avg > 0) { try { list()?.scrollToOffset({ offset: fa.avg * startIndex, animated: false }); } catch {} }
+      lastJumpAt = Date.now();
+      next();
+    }, 60);
   }, [flatListRef]);
   useEffect(() => () => { if (scrollWalkTimerRef.current) clearTimeout(scrollWalkTimerRef.current); }, []);
   const [pendingFocusTick, setPendingFocusTick] = useState(0);
@@ -4840,6 +4962,24 @@ export default function ChatScreen({ navigation, route }) {
     pendingFocusRef.current = null;
     const target = messages[idx];
     const key = target?.serverMessageId || target?.id || target?.tempId || target?.clientMessageId || target?.messageId;
+    // Far back: show a focus window around it (fast), see focusAnchorId.
+    let walkDelay = 0;
+    if (idx >= FOCUS_WINDOW_MIN_INDEX) {
+      const a = messages[idx - FOCUS_NEWER_ROWS];
+      const aKey = a?.serverMessageId || a?.id || a?.tempId || null;
+      if (aKey && aKey !== focusAnchorRef.current) {
+        focusUserScrolledRef.current = false;
+        focusAnchorRef.current = aKey;
+        setFocusAnchorId(aKey);
+        try { flatListRef.current?.scrollToOffset({ offset: 0, animated: false }); } catch {}
+        walkDelay = 80; // let the windowed list render first
+      }
+    } else if (focusAnchorRef.current) {
+      // Near the newest rows: the whole list is fast enough.
+      focusAnchorRef.current = null;
+      setFocusAnchorId(null);
+      walkDelay = 80;
+    }
     // Non-animated walk: a jump can cross hundreds of unmeasured rows; an
     // animated scroll took seconds and the highlight expired before it arrived.
     const highlight = () => {
@@ -4852,7 +4992,8 @@ export default function ChatScreen({ navigation, route }) {
       }, 3000);
     };
     // Highlight once the walk has arrived, so the user actually sees it.
-    requestAnimationFrame(() => scrollToRowReliably(key || pending.id, highlight));
+    if (walkDelay) setTimeout(() => scrollToRowReliably(key || pending.id, highlight), walkDelay);
+    else requestAnimationFrame(() => scrollToRowReliably(key || pending.id, highlight));
     return undefined;
   }, [messages, pendingFocusTick, showFocusNotFound, scrollToRowReliably]);
 
@@ -4874,6 +5015,213 @@ export default function ChatScreen({ navigation, route }) {
       else showFocusNotFound();
     })();
   }, [focusParamId, focusParamSeq, activeChatId, isLoadingInitial, jumpToMessage, startPendingFocus, showFocusNotFound, navigation]);
+
+  // ── In-chat search (server) + Go to date ────────────────────────────────
+  // Results are their own list (useChatSearch) — the chat's `messages` are never
+  // replaced. Picking a result jumps the chat to it like open-at-message.
+  const searchServerChatId = isGroupChat
+    ? (chatData?.groupId || chatData?.group?._id || activeChatId)
+    : activeChatId;
+  const getLoadedMessagesForSearch = useCallback(() => messagesRef.current || [], []);
+  const chatSearch = useChatSearch({
+    serverChatId: searchServerChatId,
+    localChatId: activeChatId,
+    myUserId: currentUserId,
+    getLoadedMessages: getLoadedMessagesForSearch,
+  });
+  // Results list over the chat while typing/filtering; closed after a pick so
+  // the chat shows the message, ▲▼ then step through the results.
+  const [searchListOpen, setSearchListOpen] = useState(false);
+  const [searchPos, setSearchPos] = useState(-1);
+  const [searchBarBottom, setSearchBarBottom] = useState(0);
+  // Short info line: Android toast; iOS has none, so an inline pill (a
+  // blocking Alert for "no messages after this date" would be heavy-handed).
+  const [inlineToast, setInlineToast] = useState(null);
+  const inlineToastTimer = useRef(null);
+  useEffect(() => () => { if (inlineToastTimer.current) clearTimeout(inlineToastTimer.current); }, []);
+  const notifyShort = useCallback((msg) => {
+    if (Platform.OS === 'android') { ToastAndroid.show(msg, ToastAndroid.SHORT); return; }
+    if (inlineToastTimer.current) clearTimeout(inlineToastTimer.current);
+    setInlineToast(msg);
+    try { AccessibilityInfo.announceForAccessibility(msg); } catch {}
+    inlineToastTimer.current = setTimeout(() => { setInlineToast(null); inlineToastTimer.current = null; }, 2600);
+  }, []);
+  const onSearchQueryChange = useCallback((q) => {
+    chatSearch.onChangeQuery(q);
+    setSearchListOpen(true);
+    setSearchPos(-1);
+  }, [chatSearch.onChangeQuery]);
+  const onSearchTypeChange = useCallback((t) => {
+    chatSearch.onChangeType(t);
+    setSearchListOpen(true);
+    setSearchPos(-1);
+  }, [chatSearch.onChangeType]);
+  const searchJumpSeqRef = useRef(0);
+  // A far result can mean loading hundreds of older messages first: show the
+  // "Finding messages…" pill meanwhile.
+  const [searchJumpBusy, setSearchJumpBusy] = useState(false);
+  const goToSearchRow = useCallback(async (row) => {
+    if (!row?.messageId || !jumpToMessage) return;
+    const mine = ++searchJumpSeqRef.current;
+    setSearchJumpBusy(true);
+    let found = false;
+    try {
+      found = await jumpToMessage({ messageId: row.messageId, seq: row.seq });
+    } finally {
+      if (mine === searchJumpSeqRef.current) setSearchJumpBusy(false);
+    }
+    if (mine !== searchJumpSeqRef.current) return; // a newer pick won
+    if (found) startPendingFocus(row.messageId);
+    else showFocusNotFound();
+  }, [jumpToMessage, startPendingFocus, showFocusNotFound]);
+  const pickSearchRow = useCallback((row) => {
+    const idx = chatSearch.rows.findIndex((r) => r.id === row.id);
+    Keyboard.dismiss();
+    setSearchListOpen(false);
+    setSearchPos(idx);
+    goToSearchRow(row);
+  }, [chatSearch.rows, goToSearchRow]);
+  // Rows are newest-first: ▲ (older) = next index, ▼ (newer) = previous index.
+  const stepSearch = useCallback(async (dir) => {
+    const rows = chatSearch.rows;
+    if (!rows.length) return;
+    let next = searchPos + (dir === 'older' ? 1 : -1);
+    if (next >= rows.length && dir === 'older') {
+      if (!chatSearch.hasMore) return;
+      await chatSearch.loadMore();
+      return; // rows update next render; the user taps ▲ again
+    }
+    if (next < 0) return;
+    next = Math.min(next, rows.length - 1);
+    setSearchPos(next);
+    goToSearchRow(rows[next]);
+  }, [chatSearch.rows, chatSearch.hasMore, chatSearch.loadMore, searchPos, goToSearchRow]);
+  const searchSenderLabel = useCallback((row) => {
+    if (row.isMine) return 'You';
+    const handle = row.senderUserName ? `@${row.senderUserName}` : '';
+    const name = row.senderId ? getReactionUserName(row.senderId) : '';
+    if (name && name !== row.senderId) return name;
+    if (row.senderHidesContact && handle) return handle;
+    return row.senderName || handle || (isGroupChat ? 'Member' : 'Contact');
+  }, [getReactionUserName, isGroupChat]);
+  const resetChatSearch = useCallback(() => {
+    chatSearch.reset();
+    setSearchListOpen(false);
+    setSearchPos(-1);
+  }, [chatSearch.reset]);
+  // Android back: results list → chat view → close search.
+  useEffect(() => {
+    if (!showSearchBar) return undefined;
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (searchListOpen && searchPos >= 0) { setSearchListOpen(false); return true; }
+      resetChatSearch();
+      setShowSearchBar(false);
+      return true;
+    });
+    return () => sub.remove();
+  }, [showSearchBar, searchListOpen, searchPos, resetChatSearch]);
+
+  const [goToDateOpen, setGoToDateOpen] = useState(false);
+  const [goToDateBusy, setGoToDateBusy] = useState(false);
+  // Load + jump to the first message at/after `startMs` (server message:at-date).
+  // `endMs` (optional): a hit after it counts as "nothing in range".
+  // → { status: 'ok'|'none'|'out-of-range'|'offline'|'failed', messageId? }
+  const jumpToFirstMessageFrom = useCallback(async (startMs, endMs = null) => {
+    if (!searchServerChatId) return { status: 'failed' };
+    let clearedAt = 0;
+    try { clearedAt = Number(await ChatDatabase.getClearedAt(activeChatId)) || 0; } catch {}
+    let at = startMs;
+    if (clearedAt && at <= clearedAt) at = clearedAt + 1;
+    // The first message on/after the day can be one deleted for me: step past
+    // it a few times before giving up.
+    for (let tries = 0; tries < 4; tries += 1) {
+      const res = await messageAtDate({ chatId: searchServerChatId, date: at });
+      if (!res.ok) return { status: res.offline ? 'offline' : 'failed' };
+      if (!res.message?.messageId) return { status: tries === 0 ? 'none' : 'failed' };
+      const msgAt = Date.parse(res.message.createdAt);
+      // Nothing on/after the day: the server answers with the chat's LAST
+      // message (older than the day).
+      if (!Number.isNaN(msgAt) && msgAt < at) return { status: 'none', lastId: res.message.messageId, lastSeq: res.message.seq };
+      if (endMs && !Number.isNaN(msgAt) && msgAt > endMs) return { status: 'out-of-range' };
+      const found = await jumpToMessage({ messageId: res.message.messageId, seq: res.message.seq });
+      if (found) { startPendingFocus(res.message.messageId); return { status: 'ok', messageId: res.message.messageId }; }
+      if (Number.isNaN(msgAt)) break;
+      at = msgAt + 1;
+    }
+    return { status: 'failed' };
+  }, [searchServerChatId, activeChatId, jumpToMessage, startPendingFocus]);
+
+  const goToDate = useCallback(async (day) => {
+    setGoToDateOpen(false);
+    if (!day || goToDateBusy) return;
+    setGoToDateBusy(true);
+    try {
+      const r = await jumpToFirstMessageFrom(new Date(day.getFullYear(), day.getMonth(), day.getDate()).getTime());
+      if (r.status === 'ok') return;
+      if (r.status === 'offline') { notifyShort("You're offline. Connect to the internet to go to a date."); return; }
+      if (r.status === 'none') {
+        notifyShort('There are no messages after this date');
+        // Show the latest message instead.
+        if (r.lastId) {
+          const found = await jumpToMessage({ messageId: r.lastId, seq: r.lastSeq });
+          if (found) startPendingFocus(r.lastId);
+        }
+        return;
+      }
+      notifyShort("Couldn't open that date");
+    } finally {
+      setGoToDateBusy(false);
+    }
+  }, [goToDateBusy, jumpToFirstMessageFrom, jumpToMessage, startPendingFocus, notifyShort]);
+
+  // Date chip with no text / type: the chat itself scrolls to the first
+  // message of the range (results list stays one tap away — the counter /
+  // the search field). With text or a type, the results list shows as usual.
+  const dateJumpSeqRef = useRef(0);
+  // iOS gives focus back to the search field when the date menu / calendar
+  // closes; that focus must not reopen the list (or the keyboard) over the
+  // chat we just scrolled.
+  const ignoreSearchFocusUntilRef = useRef(0);
+  const [dateJumpTargetId, setDateJumpTargetId] = useState(null);
+  const onSearchDateChange = useCallback(async (f) => {
+    chatSearch.onChangeDate(f);
+    setSearchPos(-1);
+    setDateJumpTargetId(null);
+    const mine = ++dateJumpSeqRef.current;
+    const range = resolveDateFilter(f);
+    const plainDateOnly = !String(chatSearch.query || '').trim() && !chatSearch.type;
+    if (!range?.from || !plainDateOnly) { setSearchListOpen(true); return; }
+    ignoreSearchFocusUntilRef.current = Date.now() + 1500;
+    Keyboard.dismiss();
+    setSearchListOpen(false);
+    setGoToDateBusy(true);
+    let r;
+    try {
+      r = await jumpToFirstMessageFrom(range.from.getTime(), range.to ? range.to.getTime() : null);
+    } finally {
+      if (mine === dateJumpSeqRef.current) setGoToDateBusy(false);
+    }
+    if (mine !== dateJumpSeqRef.current) return;
+    if (r.status === 'ok') setDateJumpTargetId(r.messageId);
+    else setSearchListOpen(true); // "No messages found" / offline results
+  }, [chatSearch.onChangeDate, chatSearch.query, chatSearch.type, jumpToFirstMessageFrom]);
+  // Once the range's results arrive, point the ▲▼ counter at the jumped row.
+  // The jumped row is the range's OLDEST, so it can sit a few pages in: page
+  // on (bounded) until it shows up.
+  const dateJumpPagesRef = useRef(0);
+  useEffect(() => {
+    if (!dateJumpTargetId) { dateJumpPagesRef.current = 0; return; }
+    if (chatSearch.loading || chatSearch.loadingMore) return;
+    const i = chatSearch.rows.findIndex((row) => sameId(row.messageId, dateJumpTargetId));
+    if (i >= 0) { setSearchPos(i); setDateJumpTargetId(null); return; }
+    if (chatSearch.hasMore && dateJumpPagesRef.current < 6) {
+      dateJumpPagesRef.current += 1;
+      chatSearch.loadMore();
+      return;
+    }
+    if (chatSearch.rows.length) setSearchPos(chatSearch.rows.length - 1);
+    setDateJumpTargetId(null);
+  }, [dateJumpTargetId, chatSearch.rows, chatSearch.loading, chatSearch.loadingMore, chatSearch.hasMore, chatSearch.loadMore]);
 
   const navigateToReplyParentRef = useRef(null);
   const navigateToReplyParent = useCallback(async (originalMsgId, depth = 0) => {
@@ -5477,6 +5825,10 @@ export default function ChatScreen({ navigation, route }) {
 
     const isMine = isOutgoingMessage(latest, currentUserId);
     if (!isMine && !isAtLatest) return;
+    if (isMine && focusAnchorRef.current) {
+      focusAnchorRef.current = null;
+      setFocusAnchorId(null);
+    }
 
 
     const pinToBottom = () => flatListRef?.current?.scrollToOffset?.({ offset: 0, animated: true });
@@ -5529,6 +5881,7 @@ export default function ChatScreen({ navigation, route }) {
       const next = !prev;
       if (!next) {
         clearSearch();
+        resetChatSearch();
       }
       return next;
     });
@@ -5536,6 +5889,7 @@ export default function ChatScreen({ navigation, route }) {
 
   const handleCloseSearchBar = () => {
     clearSearch();
+    resetChatSearch();
     setShowSearchBar(false);
   };
 
@@ -7396,12 +7750,59 @@ export default function ChatScreen({ navigation, route }) {
   // Nothing is withheld from the list any more (see translatingKeys above), so
   // the FlatList renders every message and the date-badge lookups below read
   // the very same array.
-  const renderableMessages = messages;
+  const renderableMessages = useMemo(() => {
+    if (!focusAnchorId || !Array.isArray(messages)) return messages;
+    const i = messages.findIndex((m) => (
+      sameId(m.serverMessageId, focusAnchorId) || sameId(m.id, focusAnchorId) || sameId(m.tempId, focusAnchorId)
+    ));
+    return i > 0 ? messages.slice(i) : messages;
+  }, [messages, focusAnchorId]);
+  // Grow the focus window toward the newest rows (called from handleScroll).
+  const focusExpandAtRef = useRef(0);
+  expandFocusRef.current = () => {
+    if (!focusUserScrolledRef.current || scrollWalkActiveRef.current) return;
+    const now = Date.now();
+    if (focusExpandPendingRef.current && now - focusExpandPendingRef.current < 1200) return;
+    if (now - focusExpandAtRef.current < 250) return;
+    focusExpandAtRef.current = now;
+    focusExpandPendingRef.current = now;
+    const anchor = focusAnchorRef.current;
+    const list = messages || [];
+    const i = list.findIndex((m) => sameId(m.serverMessageId, anchor) || sameId(m.id, anchor) || sameId(m.tempId, anchor));
+    const nextIdx = i - FOCUS_EXPAND_ROWS;
+    if (i <= 0 || nextIdx <= 0) { focusAnchorRef.current = null; setFocusAnchorId(null); return; }
+    const m = list[nextIdx];
+    const key = m?.serverMessageId || m?.id || m?.tempId || null;
+    // The row in the middle of the screen now; maintainVisibleContentPosition
+    // should keep it there across the prepend, but on Android the first one
+    // after a jump is often missed — then put it back by hand.
+    const probe = walkProbeRef.current;
+    const shown = messagesRef.current || [];
+    const midIdx = probe.vMin >= 0 ? Math.round((probe.vMin + probe.vMax) / 2) : -1;
+    const midRow = midIdx >= 0 ? shown[midIdx] : null;
+    const midKey = midRow ? (midRow.serverMessageId || midRow.id || midRow.tempId) : null;
+    focusAnchorRef.current = key;
+    setFocusAnchorId(key);
+    if (!midKey) return;
+    const restore = (pass) => {
+      const rows = messagesRef.current || [];
+      const ni = rows.findIndex((r) => sameId(r.serverMessageId, midKey) || sameId(r.id, midKey) || sameId(r.tempId, midKey));
+      if (ni < 0) return;
+      const p = walkProbeRef.current;
+      if (p.vMin >= 0 && ni >= p.vMin && ni <= p.vMax) return; // held
+      if (isUserScrollingRef.current) return; // the user moved on
+      try { flatListRef.current?.scrollToIndex({ index: ni, animated: false, viewPosition: 0.5 }); } catch {}
+      if (pass < 2) setTimeout(() => restore(pass + 1), 160);
+    };
+    setTimeout(() => restore(0), 220);
+  };
   // Latest list for the row renderer (neighbour grouping, reply-quote lookup):
   // rows are memoized now, so they must not read a list captured by an older
   // render of renderChatsItemBody.
-  const messagesRef = useRef(messages);
-  messagesRef.current = messages;
+  // The list AS SHOWN (focus window applied): row renderers and the scroll
+  // walk work with FlatList indexes.
+  const messagesRef = useRef(renderableMessages);
+  messagesRef.current = renderableMessages;
 
   // Written every render so renderChatsItem never reads a stale array.
   renderableMessagesRef.current = Array.isArray(renderableMessages) ? renderableMessages : [];
@@ -9097,8 +9498,9 @@ export default function ChatScreen({ navigation, route }) {
           )}
         />
 
-        {/* Search Bar */}
+        {/* Search Bar — server search (useChatSearch); filter chips below. */}
         {showSearchBar && (
+          <View onLayout={(e) => { const l = e.nativeEvent.layout; setSearchBarBottom(l.y + l.height); }}>
           <View style={{ 
             flexDirection: "row", 
             paddingHorizontal: 16, 
@@ -9109,27 +9511,38 @@ export default function ChatScreen({ navigation, route }) {
             <AppSearchBar
               style={{ flex: 1 }}
               placeholder="Search messages..."
-              value={search}
-              onChangeText={handleSearch}
-              onClear={clearSearch}
+              value={chatSearch.query}
+              onChangeText={onSearchQueryChange}
+              onClear={() => onSearchQueryChange('')}
+              onFocus={() => {
+                if (Date.now() < ignoreSearchFocusUntilRef.current) { Keyboard.dismiss(); return; }
+                if (chatSearch.hasCriteria) setSearchListOpen(true);
+              }}
               returnKeyType="search"
               autoFocus
             />
             
-            {isSearching && searchResults.length > 0 && (
+            {!searchListOpen && searchPos >= 0 && chatSearch.rows.length > 0 && (
               <View style={{ flexDirection: 'row', marginLeft: 8, gap: 4 }}>
-                <View style={{ 
-                  backgroundColor: theme.colors.menuBackground, 
-                  paddingHorizontal: 8, 
-                  paddingVertical: 4, 
-                  borderRadius: 12,
-                }}>
+                <TouchableOpacity
+                  onPress={() => setSearchListOpen(true)}
+                  accessibilityRole="button"
+                  accessibilityLabel="Show search results"
+                  style={{ 
+                    backgroundColor: theme.colors.menuBackground, 
+                    paddingHorizontal: 8, 
+                    height: 40,
+                    justifyContent: 'center',
+                    borderRadius: 20,
+                  }}
+                >
                   <Text maxFontSizeMultiplier={1.2} style={{ fontSize: 12, color: theme.colors.primaryTextColor }}>
-                    {currentSearchIndex + 1}/{searchResults.length}
+                    {searchPos + 1} of {chatSearch.rows.length}{chatSearch.hasMore ? '+' : ''}
                   </Text>
-                </View>
+                </TouchableOpacity>
                 <TouchableOpacity 
-                  onPress={goToPreviousResult} 
+                  onPress={() => stepSearch('older')} 
+                  disabled={searchPos >= chatSearch.rows.length - 1 && !chatSearch.hasMore}
                   accessibilityRole="button"
                   accessibilityLabel="Previous match"
                   hitSlop={{ top: 4, bottom: 4, left: 2, right: 2 }}
@@ -9140,12 +9553,16 @@ export default function ChatScreen({ navigation, route }) {
                     alignItems: 'center',
                     justifyContent: 'center',
                     borderRadius: 20,
+                    opacity: (searchPos >= chatSearch.rows.length - 1 && !chatSearch.hasMore) ? 0.4 : 1,
                   }}
                 >
-                  <Ionicons name="chevron-up" size={16} color={theme.colors.primaryTextColor} />
+                  {chatSearch.loadingMore
+                    ? <ActivityIndicator size="small" color={theme.colors.primaryTextColor} />
+                    : <Ionicons name="chevron-up" size={16} color={theme.colors.primaryTextColor} />}
                 </TouchableOpacity>
                 <TouchableOpacity 
-                  onPress={goToNextResult} 
+                  onPress={() => stepSearch('newer')} 
+                  disabled={searchPos <= 0}
                   accessibilityRole="button"
                   accessibilityLabel="Next match"
                   hitSlop={{ top: 4, bottom: 4, left: 2, right: 2 }}
@@ -9156,6 +9573,7 @@ export default function ChatScreen({ navigation, route }) {
                     alignItems: 'center',
                     justifyContent: 'center',
                     borderRadius: 20,
+                    opacity: searchPos <= 0 ? 0.4 : 1,
                   }}
                 >
                   <Ionicons name="chevron-down" size={16} color={theme.colors.primaryTextColor} />
@@ -9180,6 +9598,15 @@ export default function ChatScreen({ navigation, route }) {
             >
               <Ionicons name="close" size={20} color={theme.colors.primaryTextColor} />
             </TouchableOpacity>
+          </View>
+          <View style={{ backgroundColor: theme.colors.background }}>
+            <SearchFilterChips
+              type={chatSearch.type}
+              dateFilter={chatSearch.dateFilter}
+              onChangeType={onSearchTypeChange}
+              onChangeDate={onSearchDateChange}
+            />
+          </View>
           </View>
         )}
 
@@ -9279,21 +9706,25 @@ export default function ChatScreen({ navigation, route }) {
             viewabilityConfig={viewabilityConfig}
 
             removeClippedSubviews={Platform.OS === 'android'}
-            maxToRenderPerBatch={scrollWalkBoost ? 150 : 10}
+            maxToRenderPerBatch={scrollWalkBoost ? 20 : 10}
             updateCellsBatchingPeriod={scrollWalkBoost ? 16 : 50}
-            windowSize={scrollWalkBoost ? 31 : 11}
+            windowSize={11}
             ListFooterComponent={!isSearching ? renderFooter : null}
-            maintainVisibleContentPosition={{
-              minIndexForVisible: 0,
-              autoscrollToTopThreshold: 5,
-            }}
+            // In a focus window rows are PREPENDED at index 0 as it grows: keep
+            // the view still (no autoscroll-to-newest, which would skip them).
+            maintainVisibleContentPosition={focusAnchorId ? FOCUS_MVCP : LIVE_MVCP}
+            // Grows the focus window even when the list sits at offset 0 and
+            // stops sending scroll events.
+            onStartReached={focusAnchorId ? focusExpandIfIdle : undefined}
+            onStartReachedThreshold={1}
             onScrollToIndexFailed={(info) => {
               // Target row not measured yet: no animation (an animated scroll
               // across hundreds of rows took seconds and stopped short). The
               // caller's walk (scrollToRowReliably) retries the target.
-              scrollFailRef.current = { index: info.index, at: Date.now() };
-              // Jump to the estimated offset (renders the rows there); the
-              // estimate improves on every try as more rows get measured.
+              scrollFailRef.current = { index: info.index, at: Date.now(), avg: info.averageItemLength };
+              // A walk (scrollToRowReliably) does its own, relative jumps.
+              if (scrollWalkActiveRef.current) return;
+              // Jump to the estimated offset (renders the rows there).
               flatListRef.current?.scrollToOffset({
                 offset: info.averageItemLength * info.index, animated: false,
               });
@@ -9319,11 +9750,54 @@ export default function ChatScreen({ navigation, route }) {
           </View>
         )}
 
+        {inlineToast ? (
+          <View pointerEvents="none" style={{ position: 'absolute', bottom: 96, left: 24, right: 24, alignItems: 'center', zIndex: 62, elevation: 62 }}>
+            <View accessibilityLabel={inlineToast} style={{ paddingHorizontal: 16, paddingVertical: 10, borderRadius: 20, backgroundColor: 'rgba(30,30,30,0.92)' }}>
+              <Text style={{ fontSize: 14, color: '#fff', textAlign: 'center' }}>{inlineToast}</Text>
+            </View>
+          </View>
+        ) : null}
+
+        {(goToDateBusy || searchJumpBusy) && (
+          <View pointerEvents="none" style={{ position: 'absolute', top: (showSearchBar && searchBarBottom ? searchBarBottom : 74) + 12, left: 0, right: 0, alignItems: 'center', zIndex: 61, elevation: 61 }}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 14, paddingVertical: 8, borderRadius: 18, backgroundColor: theme.colors.menuBackground }}>
+              <ActivityIndicator size="small" color={theme.colors.themeColor} />
+              <Text style={{ fontSize: 13, color: theme.colors.primaryTextColor }}>Finding messages…</Text>
+            </View>
+          </View>
+        )}
+
+        {showSearchBar && searchListOpen && chatSearch.hasCriteria && searchBarBottom > 0 && (
+          <Reanimated.View
+            style={[
+              {
+                position: 'absolute', top: searchBarBottom, left: 0, right: 0, bottom: 0,
+                zIndex: 60, elevation: 60, backgroundColor: theme.colors.background,
+              },
+              rootKeyboardStyle,
+            ]}
+          >
+            <SearchResultsList
+              rows={chatSearch.rows}
+              query={chatSearch.query}
+              loading={chatSearch.loading}
+              loadingMore={chatSearch.loadingMore}
+              hasMore={chatSearch.hasMore}
+              offline={chatSearch.offline}
+              searched={chatSearch.searched}
+              onLoadMore={chatSearch.loadMore}
+              onPick={pickSearchRow}
+              senderLabel={searchSenderLabel}
+              selectedId={searchPos >= 0 ? chatSearch.rows[searchPos]?.id : null}
+            />
+          </Reanimated.View>
+        )}
+
         <Animated.View
           pointerEvents="none"
           style={{
             position: 'absolute',
-            top: showSearchBar ? 108 : 74,
+            top: showSearchBar ? (searchBarBottom || 108) : 74,
             left: 0,
             right: 0,
             alignItems: 'center',
@@ -9787,6 +10261,14 @@ export default function ChatScreen({ navigation, route }) {
                 isDark={isDarkMode}
               />
               <ChatMenuItem
+                icon="calendar-outline"
+                iconLib="Ionicons"
+                label="Go to date"
+                onPress={() => { closeChatMenu(); setTimeout(() => setGoToDateOpen(true), Platform.OS === 'ios' ? 380 : 140); }}
+                theme={theme}
+                isDark={isDarkMode}
+              />
+              <ChatMenuItem
                 icon="person-outline"
                 iconLib="Ionicons"
                 label="Contact info"
@@ -9844,6 +10326,14 @@ export default function ChatScreen({ navigation, route }) {
             </Animated.View>
           </TouchableOpacity>
         </Modal>
+
+        <DatePickerSheet
+          visible={goToDateOpen}
+          mode="single"
+          title="Go to date"
+          onCancel={() => setGoToDateOpen(false)}
+          onConfirm={goToDate}
+        />
 
         {/* ─── CLEAR CHAT CONFIRMATION ─── */}
         <Modal

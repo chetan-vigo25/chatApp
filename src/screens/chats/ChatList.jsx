@@ -13,6 +13,7 @@ import {
   StyleSheet,
   Dimensions,
   BackHandler,
+  Keyboard,
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useTheme } from '../../contexts/ThemeContext';
@@ -50,6 +51,10 @@ import { requestContactsPermission } from '../../contexts/useContactSync';
 import useOpenUserChat from '../../hooks/useOpenUserChat';
 import UserSearchRow from '../../components/UserSearchRow';
 import AppSearchBar from '../../components/AppSearchBar';
+import GlobalMessageResults from '../../components/GlobalMessageResults';
+import { SearchFilterChips } from '../../components/ChatSearchPanel';
+import useGlobalMessageSearch from '../../hooks/useGlobalMessageSearch';
+import { resultChatKey } from '../../utils/chatSearch';
 import { getUserSettings } from '../../Redux/Services/Profile/Settings.Services';
 import {
   DELETED_PWD_SET_KEY,
@@ -441,6 +446,20 @@ export default function ChatList({ navigation }) {
   // "Yesterday" etc. (only the ~10-15 mounted rows re-render — negligible).
   const [timeTick, setTimeTick] = useState(0);
   const [searchQuery, setSearchQuery] = useState('');
+  // Global message search (Step 26): type / date chips under the search bar.
+  // With a chip on, only matching MESSAGES are listed (chats/people hidden).
+  const [msgType, setMsgType] = useState(null);
+  const [msgDateFilter, setMsgDateFilter] = useState(null);
+  const [searchFocused, setSearchFocused] = useState(false);
+  const msgFiltersOn = Boolean(msgType || msgDateFilter);
+  // Read by the (earlier-declared) Back handler without re-subscribing.
+  const searchFocusedRef = useRef(false);
+  const searchQueryRef = useRef('');
+  const msgFiltersOnRef = useRef(false);
+  const exitSearchModeRef = useRef(null);
+  searchFocusedRef.current = searchFocused;
+  searchQueryRef.current = searchQuery;
+  msgFiltersOnRef.current = msgFiltersOn;
   const [activeFilter, setActiveFilter] = useState('all');
   const [actionSheetVisible, setActionSheetVisible] = useState(false);
   const [muteSheetVisible, setMuteSheetVisible] = useState(false);
@@ -507,6 +526,11 @@ export default function ChatList({ navigation }) {
     const onBack = () => {
       if (selectionMode || selectedChatIds.length > 0) {
         exitSelectionMode();
+        return true;
+      }
+      // Back closes search mode (text + message filters) before the app.
+      if (searchFocusedRef.current || searchQueryRef.current || msgFiltersOnRef.current) {
+        exitSearchModeRef.current?.();
         return true;
       }
       return false;
@@ -736,6 +760,7 @@ export default function ChatList({ navigation }) {
   // Existing chats the server matched by @username / number — shown as chat
   // rows, the way WhatsApp surfaces a thread for any key that identifies it.
   const displayedChats = useMemo(() => {
+    if (msgFiltersOn) return [];
     if (!isSearching || !(directoryResults || []).length) return filteredChats;
     const hitIds = new Set(
       directoryResults.map((u) => String(u?.userId || '')).filter((id) => id && chatPeerIds.has(id)),
@@ -750,7 +775,7 @@ export default function ChatList({ navigation }) {
       return hitIds.has(String(peerIdOf(c, currentUserId) || c?.peerUser?._id || ''));
     });
     return extra.length ? [...filteredChats, ...extra] : filteredChats;
-  }, [isSearching, directoryResults, filteredChats, chatPeerIds, dedupedChatList, activeFilter, currentUserId]);
+  }, [msgFiltersOn, isSearching, directoryResults, filteredChats, chatPeerIds, dedupedChatList, activeFilter, currentUserId]);
 
   const userSearchResults = useMemo(() => {
     if (!isSearching) return [];
@@ -799,6 +824,137 @@ export default function ChatList({ navigation }) {
     [effectiveChatList, effectiveArchivedChatList],
   );
   const { openUserChat, openingUserId } = useOpenUserChat({ chats: openChatSearchPool });
+
+  // ── Messages across every chat (message:search:global) ──────────────────
+  const groupChatIds = useMemo(() => {
+    const set = new Set();
+    openChatSearchPool.forEach((c) => {
+      if (!(c?.chatType === 'group' || c?.isGroup)) return;
+      [c?.groupId, c?.group?._id, c?.chatId, c?._id].forEach((v) => { if (v) set.add(String(v)); });
+    });
+    return set;
+  }, [openChatSearchPool]);
+  const isGroupChatId = useCallback((id) => groupChatIds.has(String(id)), [groupChatIds]);
+  const messageSearch = useGlobalMessageSearch({
+    query: searchQuery,
+    type: msgType,
+    dateFilter: msgDateFilter,
+    enabled: true,
+    myUserId: currentUserId,
+    isGroupChatId,
+  });
+  // chat-list row for a result: groups by group id, 1:1 by chat id or peer.
+  const getRelativeTime = useCallback((value) => {
+    const ts = value ? new Date(value).getTime() : 0;
+    if (!ts) return '';
+    const msgDate = new Date(ts);
+    const now = new Date();
+    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const yesterdayStart = todayStart - 86400000;
+    const weekAgoStart = todayStart - 6 * 86400000;
+    const formatTime = (d) => {
+      let h = d.getHours();
+      const m = String(d.getMinutes()).padStart(2, '0');
+      const ampm = h >= 12 ? 'PM' : 'AM';
+      h = h % 12 || 12;
+      return `${h}:${m} ${ampm}`;
+    };
+    if (ts >= todayStart) return formatTime(msgDate);
+    if (ts >= yesterdayStart) return 'Yesterday';
+    if (ts >= weekAgoStart) return msgDate.toLocaleDateString(undefined, { weekday: 'long' });
+    return `${String(msgDate.getDate()).padStart(2, '0')}/${String(msgDate.getMonth() + 1).padStart(2, '0')}/${String(msgDate.getFullYear()).slice(-2)}`;
+  }, []);
+
+  const chatForResult = useCallback((row) => {
+    const { key, isGroup, peerUserId } = resultChatKey(row, currentUserId);
+    if (!key) return null;
+    return openChatSearchPool.find((c) => {
+      const ids = [c?.chatId, c?._id, c?.groupId, c?.group?._id].filter(Boolean).map(String);
+      if (ids.includes(String(key))) return true;
+      if (!isGroup && peerUserId && !(c?.chatType === 'group' || c?.isGroup)) {
+        return String(peerIdOf(c, currentUserId) || c?.peerUser?._id || '') === String(peerUserId);
+      }
+      return false;
+    }) || null;
+  }, [openChatSearchPool, currentUserId]);
+  const describeMessageResult = useCallback((row) => {
+    const chat = chatForResult(row);
+    let title;
+    let avatarUri = null;
+    if (chat) {
+      title = chatRowLabel(chat, myProfile);
+      avatarUri = (chat?.chatType === 'group' || chat?.isGroup)
+        ? (chat?.chatAvatar || chat?.group?.avatar || chat?.groupAvatar || null)
+        : (chat?.peerUser?.profileImage || null);
+    } else if (row.isGroup) {
+      title = 'Group';
+    } else {
+      title = row.isMine ? 'Chat' : resolveCanonicalName({
+        userId: row.senderId, pushName: row.senderName, username: row.senderUserName || null,
+        hideContact: row.senderHidesContact, fallback: row.senderUserName ? `@${row.senderUserName}` : 'Unknown',
+      });
+    }
+    let prefix = null;
+    if (row.isMine) prefix = 'You';
+    else if (row.isGroup) {
+      prefix = resolveCanonicalName({
+        userId: row.senderId, pushName: row.senderName, username: row.senderUserName || null,
+        hideContact: row.senderHidesContact, fallback: row.senderUserName ? `@${row.senderUserName}` : 'Member',
+      });
+    }
+    // Same avatar identity as the chat row (ChatCard): letter of my saved
+    // name, else the peer's own profile name; person icon only for a bare
+    // number; colour keyed by the peer's user id.
+    const { peerUserId } = resultChatKey(row, currentUserId);
+    const peerId = chat?.peerUser?._id || chat?.peerUser?.userId || chat?.peerUserId || peerUserId;
+    let letter = null;
+    let personIcon = false;
+    let color;
+    if (row.isGroup) {
+      color = getAvatarColor(title || row.groupId);
+    } else {
+      const phone = chat?.mobileNumber || chat?.peerUser?.mobileNumber || '';
+      const source = avatarNameSource({
+        savedName: getSavedName({ userId: peerId, phone }),
+        profileName: getPeerProfileName(peerId),
+        displayName: title,
+      });
+      const showInitial = shouldShowAvatarInitial(source);
+      personIcon = !showInitial;
+      letter = showInitial ? getAvatarInitial(source) : null;
+      color = showInitial ? getAvatarColor(peerId || title) : UNSAVED_AVATAR_BG;
+    }
+    return {
+      title,
+      avatarUri,
+      prefix,
+      personIcon,
+      letter,
+      color,
+      time: getRelativeTime(row.createdAt),
+    };
+    // namesVersion: saved-contact names changed
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [chatForResult, myProfile, currentUserId, namesVersion, getRelativeTime]);
+  const openMessageResult = useCallback((row) => {
+    if (!row?.messageId) return;
+    Keyboard.dismiss();
+    const focus = { focusMessageId: row.messageId, ...(row.seq ? { focusSeq: row.seq } : {}) };
+    const chat = chatForResult(row);
+    if (chat) {
+      navigation.navigate('ChatScreen', { item: chat, ...focus });
+      const cid = chat?.chatId || chat?._id;
+      if (cid) prewarmChat(cid);
+      return;
+    }
+    // Not in the list (e.g. removed from it): open by id.
+    const { key, isGroup, peerUserId } = resultChatKey(row, currentUserId);
+    if (!key) return;
+    const item = isGroup
+      ? { chatId: key, _id: key, groupId: key, chatType: 'group', isGroup: true }
+      : { chatId: key, _id: key, chatType: 'private', peerUserId, peerUser: peerUserId ? { _id: peerUserId } : undefined };
+    navigation.navigate('ChatScreen', { item, ...focus });
+  }, [chatForResult, currentUserId, navigation]);
 
   const handleUserResultPress = useCallback(async (row) => {
     if (!row?.contact) return;
@@ -1232,7 +1388,24 @@ export default function ChatList({ navigation }) {
     }
   };
 
-  const clearSearch = () => setSearchQuery('');
+  const clearSearch = () => {
+    setSearchQuery('');
+    if (!msgFiltersOn) setSearchFocused(false);
+  };
+  // Leave search mode completely: text, message filters and the chips row.
+  const exitSearchMode = useCallback(() => {
+    setSearchQuery('');
+    setMsgType(null);
+    setMsgDateFilter(null);
+    setSearchFocused(false);
+    Keyboard.dismiss();
+  }, []);
+  exitSearchModeRef.current = exitSearchMode;
+  // Leaving the screen with nothing typed and no filter ends search mode, so
+  // coming back doesn't show a lone chips row.
+  useFocusEffect(useCallback(() => () => {
+    if (!searchQueryRef.current && !msgFiltersOnRef.current) setSearchFocused(false);
+  }, []));
 
   const getPreviewText = useCallback((text, maxLength = 20) => {
     if (!text) return '';
@@ -1240,26 +1413,6 @@ export default function ChatList({ navigation }) {
     return `${text.substring(0, maxLength)}... `;
   }, []);
 
-  const getRelativeTime = useCallback((value) => {
-    const ts = value ? new Date(value).getTime() : 0;
-    if (!ts) return '';
-    const msgDate = new Date(ts);
-    const now = new Date();
-    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
-    const yesterdayStart = todayStart - 86400000;
-    const weekAgoStart = todayStart - 6 * 86400000;
-    const formatTime = (d) => {
-      let h = d.getHours();
-      const m = String(d.getMinutes()).padStart(2, '0');
-      const ampm = h >= 12 ? 'PM' : 'AM';
-      h = h % 12 || 12;
-      return `${h}:${m} ${ampm}`;
-    };
-    if (ts >= todayStart) return formatTime(msgDate);
-    if (ts >= yesterdayStart) return 'Yesterday';
-    if (ts >= weekAgoStart) return msgDate.toLocaleDateString(undefined, { weekday: 'long' });
-    return `${String(msgDate.getDate()).padStart(2, '0')}/${String(msgDate.getMonth() + 1).padStart(2, '0')}/${String(msgDate.getFullYear()).slice(-2)}`;
-  }, []);
 
   const renderMessageStatus = useCallback((item) => {
     // Hide ticks on chat summary when the last message is incoming (receiver side).
@@ -1887,10 +2040,14 @@ export default function ChatList({ navigation }) {
   // ─── RENDER ───
 
   const renderEmptyComponent = () => {
+    // Message results (footer) carry the search when chips are on, or while
+    // they load / have rows.
+    if (msgFiltersOn) return null;
     if (isSearching) {
       // People to start a chat with ARE results — the section below carries
       // them, so an empty-state block on top of it would contradict itself.
       if (userSearchResults.length > 0 || directoryLoading) return null;
+      if (messageSearch.loading || messageSearch.rows.length > 0) return null;
       return (
         <View style={styles.emptyWrap}>
           <View style={[styles.emptyIconCircle, { backgroundColor: isDarkMode ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0.04)' }]}>
@@ -1928,6 +2085,20 @@ export default function ChatList({ navigation }) {
    * debounced), and keeping them out of `data` leaves the chat list's own
    * keyExtractor, getItemLayout and selection logic untouched.
    */
+  const renderSearchFooter = () => (
+    <View>
+      {msgFiltersOn ? null : renderUserSearchResults()}
+      <GlobalMessageResults
+        search={messageSearch}
+        query={searchQuery}
+        describe={describeMessageResult}
+        onPick={openMessageResult}
+        colors={theme.colors}
+        accent={theme.colors.themeColor}
+      />
+    </View>
+  );
+
   const renderUserSearchResults = () => {
     if (!isSearching) return null;
     if (userSearchResults.length === 0) {
@@ -1993,7 +2164,25 @@ export default function ChatList({ navigation }) {
   // Pinned (non-scrolling) section: ONLY the search bar.
   const pinnedSearchAndFilters = (
     <View style={[styles.pinnedHeaderWrap, { backgroundColor: theme.colors.background }]}>
-      <AppSearchBar value={searchQuery} onChangeText={setSearchQuery} onClear={clearSearch} />
+      <AppSearchBar
+        value={searchQuery}
+        onChangeText={setSearchQuery}
+        onClear={clearSearch}
+        // Sticky: blur alone (date menu, chip tap, keyboard hide) must NOT
+        // hide the chips, or the date menu would close itself. The mode ends
+        // on Back, on clearing with no filters, or on dragging an idle list.
+        onFocus={() => setSearchFocused(true)}
+      />
+      {(searchFocused || isSearching || msgFiltersOn) ? (
+        <View style={styles.msgChipsWrap}>
+          <SearchFilterChips
+            type={msgType}
+            dateFilter={msgDateFilter}
+            onChangeType={setMsgType}
+            onChangeDate={setMsgDateFilter}
+          />
+        </View>
+      ) : null}
     </View>
   );
 
@@ -2195,10 +2384,18 @@ export default function ChatList({ navigation }) {
             onRefresh={handleRefresh}
             ListHeaderComponent={listHeader}
             ListEmptyComponent={renderEmptyComponent}
-            ListFooterComponent={renderUserSearchResults}
+            ListFooterComponent={renderSearchFooter}
             // Without this the first tap on a search result only dismisses the
             // keyboard, and the row looks unresponsive.
             keyboardShouldPersistTaps="handled"
+            // Dragging the list with nothing typed and no filter set leaves
+            // search mode (the chips row would otherwise stay up forever).
+            onScrollBeginDrag={() => {
+              if (searchFocusedRef.current && !searchQueryRef.current && !msgFiltersOnRef.current) {
+                setSearchFocused(false);
+                Keyboard.dismiss();
+              }
+            }}
             style={{ width: '100%' }}
             contentContainerStyle={styles.listContent}
             removeClippedSubviews={Platform.OS === 'android'}
@@ -2742,6 +2939,10 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     paddingTop: 4,
     paddingBottom: 4,
+  },
+  msgChipsWrap: {
+    marginTop: 8,
+    marginHorizontal: -12,
   },
   pinnedHeaderWrap: {
     paddingHorizontal: 12,

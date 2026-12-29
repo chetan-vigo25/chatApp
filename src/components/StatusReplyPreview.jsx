@@ -11,6 +11,20 @@ import { toSecureMediaUri } from '../utils/mediaService';
 import { statusServices } from '../Redux/Services/Status/Status.Services';
 import { cachedImageSource } from '../utils/imageSource';
 import { useLocalStatusThumb, saveStatusThumb } from '../services/statusThumbStore';
+import { resolveStatusPreviewKind, statusFileLabel } from '../utils/statusContent';
+import { outgoingPaletteFor, sentBubbleBgFor, withAlpha } from '../contexts/ThemeContext';
+
+// Step 24 — per-type look of the card (label, inline glyph, box glyph).
+const KIND_UI = {
+  image:    { label: 'Photo status',    icon: 'camera' },
+  gif:      { label: 'GIF status',      icon: 'images' },
+  video:    { label: 'Video status',    icon: 'videocam' },
+  audio:    { label: 'Audio status',    icon: 'mic',           box: 'mic' },
+  document: { label: 'Document status', icon: 'document-text', box: 'document-text' },
+  link:     { label: 'Link',            icon: 'link' },
+  text:     { label: 'Text status',     icon: null },
+  unknown:  { label: 'Status',          icon: 'ellipsis-horizontal-circle', box: 'ellipsis-horizontal' },
+};
 
 // statusId → { mediaUrl, thumbnailUrl } | null. Messages persisted before the
 // backend stored preview keys have NULL preview URLs in SQLite forever — this
@@ -53,15 +67,15 @@ const StatusReplyPreview = React.memo(function StatusReplyPreview({
 }) {
   // Hooks run unconditionally (before any early return) — React rule.
   const statusId  = statusRef ? String(statusRef) : null;
-  const mediaType = String(statusPreview?.mediaType || 'text').toLowerCase();
-  const isImage   = mediaType === 'image';
-  const isVideo   = mediaType === 'video';
-  const isLink    = mediaType === 'link';
-  const isText    = !isImage && !isVideo && !isLink;
+  const info      = resolveStatusPreviewKind(statusPreview);
+  const kind      = info.kind;
+  const ui        = KIND_UI[kind] || KIND_UI.unknown;
+  const isVideo   = kind === 'video';
+  const isGif     = kind === 'gif';
+  // Picture kinds own the thumbnail box; everything else gets a glyph swatch.
+  const isVisual  = kind === 'image' || isGif || isVideo;
 
-  const storedThumb = statusPreview
-    ? (statusPreview.thumbnailUrl || statusPreview.mediaUrl || null)
-    : null;
+  const storedThumb = statusPreview ? info.thumbUrl : null;
 
   const [healed, setHealed] = useState(
     statusId ? (healedUrlCache.get(statusId) || null) : null
@@ -76,7 +90,7 @@ const StatusReplyPreview = React.memo(function StatusReplyPreview({
 
   useEffect(() => {
     // Media previews with NO stored URL, or whose stored URL expired.
-    if (!statusId || (storedThumb && !storedFailed) || (!isImage && !isVideo)) return;
+    if (!statusId || (storedThumb && !storedFailed) || !isVisual) return;
     if (healedUrlCache.has(statusId)) {
       setHealed(healedUrlCache.get(statusId) || null);
       return;
@@ -102,7 +116,7 @@ const StatusReplyPreview = React.memo(function StatusReplyPreview({
       }
     })();
     return () => { alive = false; };
-  }, [statusId, storedThumb, storedFailed, isImage, isVideo]);
+  }, [statusId, storedThumb, storedFailed, isVisual]);
 
   if (!statusRef || !statusPreview) return null;
 
@@ -113,9 +127,11 @@ const StatusReplyPreview = React.memo(function StatusReplyPreview({
 
   // Accent colour: green when the bubble is mine, light-teal otherwise.
   // chatColor is honoured if the user has customised the theme.
-  const accent = isMyMessage
-    ? (chatColor || SELF_ACCENT)
-    : OTHER_ACCENT;
+  // Inside MY bubble the colours come from the bubble's own contrast-checked
+  // palette (same as ReplyBubble): chatColor IS the bubble colour, so using it
+  // here made the header and the bar vanish into the bubble.
+  const out = isMyMessage ? outgoingPaletteFor(sentBubbleBgFor(chatColor || SELF_ACCENT, theme), theme) : null;
+  const accent = isMyMessage ? (out?.link || '#ffffff') : OTHER_ACCENT;
 
   // Card background — sits one layer "deeper" than the bubble so the quote
   // feels recessed. The numeric values mirror ReplyBubble exactly so both
@@ -124,12 +140,12 @@ const StatusReplyPreview = React.memo(function StatusReplyPreview({
   // this card used to render its light-mode wash inside a dark bubble.
   const isDark = isDarkMode;
   const cardBg = isMyMessage
-    ? 'rgba(0,0,0,0.13)'
+    ? (out?.text ? withAlpha(out.text, 0.10) : 'rgba(0,0,0,0.13)')
     : (isDark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.045)');
 
   // Subtitle palette
   const subtitleColor = isMyMessage
-    ? 'rgba(255,255,255,0.82)'
+    ? (out?.text ? withAlpha(out.text, 0.82) : 'rgba(255,255,255,0.82)')
     : (theme?.colors?.secondaryTextColor
         || theme?.colors?.placeHolderTextColor
         || '#667781');
@@ -137,7 +153,8 @@ const StatusReplyPreview = React.memo(function StatusReplyPreview({
   // Subtitle text — WhatsApp shows the caption when present, otherwise a
   // typed label ("Photo" / "Video" / "Text status").
   const subtitleText = (statusPreview.text && String(statusPreview.text).trim())
-    || (isVideo ? 'Video status' : isImage ? 'Photo status' : isLink ? 'Link' : 'Text status');
+    || (kind === 'document' && info.fileName)
+    || ui.label;
 
   // First glyph for text statuses — WhatsApp shows a capitalised initial on
   // the swatch, falling back to a quote mark when the body is empty.
@@ -148,13 +165,9 @@ const StatusReplyPreview = React.memo(function StatusReplyPreview({
   })();
 
   // Inline icon shown before the subtitle for media types — WhatsApp pattern.
-  const inlineIcon = isImage
-    ? <Ionicons name="camera"      size={12} color={subtitleColor} style={styles.inlineIcon} />
-    : isVideo
-      ? <Ionicons name="videocam"  size={12} color={subtitleColor} style={styles.inlineIcon} />
-      : isLink
-        ? <Ionicons name="link"    size={12} color={subtitleColor} style={styles.inlineIcon} />
-        : null;
+  const inlineIcon = ui.icon
+    ? <Ionicons name={ui.icon} size={12} color={subtitleColor} style={styles.inlineIcon} />
+    : null;
 
   return (
     <TouchableOpacity
@@ -210,7 +223,7 @@ const StatusReplyPreview = React.memo(function StatusReplyPreview({
 
       {/* Thumbnail */}
       <View style={styles.thumbWrap}>
-        {(isImage || isVideo) && thumb && !thumbFailed ? (
+        {isVisual && thumb && !thumbFailed ? (
           <>
             <Image
               source={localThumb ? { uri: localThumb } : cachedImageSource(remoteThumb)}
@@ -235,12 +248,26 @@ const StatusReplyPreview = React.memo(function StatusReplyPreview({
                 <Ionicons name="play" size={12} color="#fff" />
               </View>
             )}
+            {isGif && (
+              <View style={styles.gifBadge}>
+                <Text style={styles.gifBadgeText}>GIF</Text>
+              </View>
+            )}
           </>
-        ) : (isImage || isVideo) ? (
+        ) : isVisual ? (
           // Media whose picture is gone (link + status expired, never cached):
           // a type glyph instead of an empty gray box.
           <View style={[styles.textSwatch, { backgroundColor: isDark ? '#2a3942' : '#c9d3d8' }]}>
             <Ionicons name={isVideo ? 'videocam' : 'image'} size={20} color="#fff" />
+          </View>
+        ) : ui.box ? (
+          // Audio / document / a type this app doesn't know: a glyph, never
+          // the text-status letter swatch.
+          <View style={[styles.textSwatch, { backgroundColor: kind === 'audio' ? '#e0794b' : kind === 'document' ? '#5b7cfa' : (isDark ? '#2a3942' : '#8696a0') }]}>
+            <Ionicons name={ui.box} size={20} color="#fff" />
+            {kind === 'document' ? (
+              <Text style={styles.docExt} numberOfLines={1}>{statusFileLabel(info.fileName, info.mimeType)}</Text>
+            ) : null}
           </View>
         ) : (
           // Text / link status — render a coloured swatch with the first
@@ -336,6 +363,13 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     backgroundColor: 'rgba(0,0,0,0.32)',
   },
+  gifBadge: {
+    position: 'absolute', left: 3, bottom: 3,
+    paddingHorizontal: 3, borderRadius: 3,
+    backgroundColor: 'rgba(0,0,0,0.55)',
+  },
+  gifBadgeText: { color: '#fff', fontSize: 8, fontFamily: 'Roboto-SemiBold', fontWeight: '700' },
+  docExt: { color: '#fff', fontSize: 8, fontFamily: 'Roboto-SemiBold', marginTop: 1 },
   textSwatch: {
     width: '100%',
     height: '100%',
