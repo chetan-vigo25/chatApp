@@ -16,6 +16,7 @@ import { toSecureMediaUri } from '../../utils/mediaService';
 import { Image as ExpoImage } from 'expo-image';
 import { cachedImageSource } from '../../utils/imageSource';
 import PersonAvatar from '../../components/GroupSenderAvatar';
+import { resolveStatusContent, statusRingCounts } from '../../utils/statusContent';
 
 // Status media are S3 presigned links re-signed on every /my and /feed fetch,
 // and this list refetches on every focus. RN <Image> drops the old bitmap the
@@ -45,14 +46,13 @@ function StatusThumb({ status, style }) {
   // TOP LEVEL for OTHER users' statuses (/feed, socket) — resolve from both so
   // others' thumbnails also show. OUTSIDE we prefer the small `thumbnailUrl`
   // (the full-res `mediaUrl` is only used inside the viewer when opened).
-  const firstItem  = status.mediaItems?.[0] || null;
-  const statusType = firstItem?.mediaType || status.mediaType || status.type
-    || (status.textContent ? 'text' : null);
-  // Video: NEVER fall back to mediaUrl — an .mp4 in <Image> paints black AND
-  // downloads the full video for a 56px ring. Image fallback stays (legacy
-  // statuses without server thumbs; new uploads all get a 320px webp thumb).
-  const thumbUrl   = firstItem?.thumbnailUrl || status.thumbnailUrl
-    || (statusType !== 'video' ? (firstItem?.mediaUrl || status.mediaUrl) : null) || null;
+  // One reading for both shapes (utils/statusContent, Step 21). Video: the
+  // thumb is NEVER the mediaUrl — an .mp4 in <Image> paints black AND
+  // downloads the full video for a 56px ring. Images may fall back to the
+  // full url (legacy statuses without server thumbs).
+  const content    = resolveStatusContent(status);
+  const statusType = content.kind;
+  const thumbUrl   = content.thumbUrl;
 
   if ((statusType === 'image' || statusType === 'video') && thumbUrl) {
     return <RemoteThumb uri={thumbUrl} style={style} />;
@@ -72,6 +72,27 @@ function StatusThumb({ status, style }) {
     return (
       <View style={[style, styles.thumbLink]}>
         <Feather name="link" size={16} color="#cbd5e1" />
+      </View>
+    );
+  }
+  if (statusType === 'audio') {
+    return (
+      <View style={[style, styles.thumbIcon, styles.thumbAudio]}>
+        <Ionicons name="musical-notes" size={18} color="#fff" />
+      </View>
+    );
+  }
+  if (statusType === 'document') {
+    return (
+      <View style={[style, styles.thumbIcon, styles.thumbDoc]}>
+        <Ionicons name="document-text" size={18} color="#fff" />
+      </View>
+    );
+  }
+  if (statusType === 'unknown') {
+    return (
+      <View style={[style, styles.thumbIcon, styles.thumbNeutral]}>
+        <Ionicons name="help" size={16} color="#cbd5e1" />
       </View>
     );
   }
@@ -204,6 +225,8 @@ export default function StatusList({ navigation }) {
 
   // ── My Status row ──────────────────────────────────────────────────────────
   const renderMyStatus = () => {
+    // One segment per file (Step 22).
+    const myRingCount = statusRingCounts(myStatuses).count;
     const onOpen = () => hasMyStatus
       ? navigation.navigate('StatusViewer', { statuses: myStatuses, startIndex: 0, isMine: true })
       : navigation.navigate('StatusCreate');
@@ -215,8 +238,8 @@ export default function StatusList({ navigation }) {
             {hasMyStatus ? (
               <>
                 <SegmentedRing
-                  count={myStatuses.length}
-                  viewedCount={myStatuses.length /* own ring treated as viewed */}
+                  count={myRingCount}
+                  viewedCount={myRingCount /* own ring treated as viewed */}
                   size={56}
                   strokeWidth={2.5}
                 />
@@ -263,7 +286,12 @@ export default function StatusList({ navigation }) {
   // ── Status row — works for both contacts and the official broadcast entry ───
   const renderContactStatus = ({ item }) => {
     const isOfficial   = !!item.isOfficial;
-    const statusCount  = item.count || item.statuses?.length || 0;
+    // Counted per FILE (Step 22) — a status with several files shows one
+    // segment each, like the viewer's slides.
+    const ring = item.statuses?.length
+      ? statusRingCounts(item.statuses, (s) => (isOfficial && s.isViewed) || viewedStatusIds.includes(String(s._id)))
+      : null;
+    const statusCount  = ring ? ring.count : (item.count || 0);
     // Prefer the locally-saved contact name; fall back to phone number when
     // the contact is not saved on this device, then to the server-side name.
     const serverName   = item.name || item.fullName;
@@ -271,9 +299,7 @@ export default function StatusList({ navigation }) {
     const displayName  = isOfficial
       ? item.name
       : resolveName(item.userId, serverName, phone, peerPrivacyOf(item));
-    const viewedCount  = (item.statuses || []).filter(
-      s => (isOfficial && s.isViewed) || viewedStatusIds.includes(String(s._id))
-    ).length;
+    const viewedCount  = ring ? ring.viewedCount : 0;
     const allSeen      = viewedCount >= statusCount;
 
     const onOpen = () => navigation.navigate('StatusViewer', {
@@ -594,4 +620,7 @@ const styles = StyleSheet.create({
   thumbText:     { justifyContent: 'center', alignItems: 'center', padding: 3 },
   thumbTextBody: { color: '#fff', fontSize: 7, textAlign: 'center', lineHeight: 9 },
   thumbLink:     { backgroundColor: '#1a3a5c', alignItems: 'center', justifyContent: 'center' },
+  thumbIcon:     { alignItems: 'center', justifyContent: 'center' },
+  thumbAudio:    { backgroundColor: '#2d3436' },
+  thumbDoc:      { backgroundColor: '#3b82f6' },
 });

@@ -191,6 +191,34 @@ export const statusServices = {
     return Promise.reject(response?.message);
   },
 
+  /** Post someone else's status (allowSharing:true) to my own status.
+   *  body = { visibility, onlyUserIds?, excludeUserIds?, allowSharing, caption? } */
+  async reshareStatus(statusId, body) {
+    const response = await apiCall('POST', `${BASE}/${statusId}/reshare`, body, { silent: true });
+    if (response?.statusCode === 200) return response;
+    return Promise.reject(response?.message || "Couldn't share this status");
+  },
+
+  // ── Close friends (stored on the server; visibility 'closeFriends' uses it) ──
+
+  async getCloseFriends() {
+    const response = await apiCall('GET', `${BASE}/close-friends`, {}, { silent: true });
+    if (response?.statusCode === 200) {
+      const list = response?.data?.userIds;
+      return Array.isArray(list) ? list.map(String) : [];
+    }
+    return Promise.reject(response?.message || "Couldn't load close friends");
+  },
+
+  async setCloseFriends(userIds) {
+    const response = await apiCall('POST', `${BASE}/close-friends`, { userIds }, { silent: true });
+    if (response?.statusCode === 200) {
+      const list = response?.data?.userIds;
+      return Array.isArray(list) ? list.map(String) : (userIds || []).map(String);
+    }
+    return Promise.reject(response?.message || "Couldn't save the list");
+  },
+
   async shareStatus(statusId, targetChatIds) {
     const response = await apiCall('POST', `${BASE}/${statusId}/share`, { targetChatIds });
     if (response?.statusCode === 200) return response;

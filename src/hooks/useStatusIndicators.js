@@ -29,6 +29,7 @@ import {
   hydrateViewedStatusIds,
 } from '../Redux/Reducer/Status/Status.reducer';
 import { ensureStatusSocketListeners } from '../services/statusSocketWiring';
+import { statusRingCounts } from '../utils/statusContent';
 
 export default function useStatusIndicators() {
   const dispatch = useDispatch();
@@ -57,8 +58,9 @@ export default function useStatusIndicators() {
       const uid = String(group?.userId || group?._id || '');
       if (!uid || statuses.length === 0) continue;
 
-      const viewedCount = statuses.filter((s) => viewedSet.has(String(s._id))).length;
-      const count = statuses.length;
+      // Counted per FILE (Step 22): a status holding several files shows
+      // one segment per file, like the viewer's slides.
+      const { count, viewedCount } = statusRingCounts(statuses, (s) => viewedSet.has(String(s._id)));
       map[uid] = {
         group,
         count,

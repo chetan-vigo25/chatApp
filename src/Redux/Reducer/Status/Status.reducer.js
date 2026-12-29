@@ -482,6 +482,11 @@ const statusSlice = createSlice({
         }] : []),
         myReaction:   null,
       };
+      // Per-status switches (Step 23: allowSharing → "Share to my status",
+      // reshare label). Copied only when the snapshot carries them; the next
+      // /feed refresh replaces this object with the full document anyway.
+      ['allowSharing', 'allowReplies', 'allowReactions', 'isReshared', 'resharedFrom', 'visibility']
+        .forEach((k) => { if (snap[k] !== undefined) newStatus[k] = snap[k]; else if (p[k] !== undefined) newStatus[k] = p[k]; });
 
       const existing = state.contactStatuses.find(c => String(c.userId) === ownerId);
       const nowIso   = new Date().toISOString();

@@ -17,7 +17,7 @@ import React, {
 import {
   View, Text, Image, TouchableOpacity, StyleSheet,
   Dimensions, StatusBar, Alert, FlatList, TextInput,
-  Platform, ActionSheetIOS,
+  Platform, ActionSheetIOS, ToastAndroid,
   Modal, ActivityIndicator, Animated, Easing, Linking, AppState, Keyboard,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -30,8 +30,14 @@ import {
   removeLocalStatus, reactToStatusAction, replyToStatusAction, optimisticReact,
   reportStatusAction, hideStatusAction, removeStatusFromSocket,
   handleReactionUpdateFromSocket, triggerLikeAnimation,
-  clearLikeAnimation, seedReactionCache,
+  clearLikeAnimation, seedReactionCache, fetchMyStatuses,
 } from '../../Redux/Reducer/Status/Status.reducer';
+import { statusServices } from '../../Redux/Services/Status/Status.Services';
+import StatusAudienceSheet, { statusAudienceErrText } from '../../components/StatusAudienceSheet';
+import useStatusAudience from '../../hooks/useStatusAudience';
+import {
+  audienceError, audiencePayload, canReshareStatus, isResharedStatus,
+} from '../../utils/statusAudience';
 import { getSocket } from '../../Redux/Services/Socket/socket';
 import useContactDirectory from '../../hooks/useContactDirectory';
 import { toSecureMediaUri } from '../../utils/mediaService';
@@ -43,6 +49,7 @@ import ReportBottomSheet from '../../components/ReportBottomSheet';
 // person's OWN profile name (never the @username / saved label).
 import PersonAvatar from '../../components/GroupSenderAvatar';
 import { useTheme } from '../../contexts/ThemeContext';
+import { resolveStatusContent, formatStatusFileSize, statusFileLabel, expandStatusSlides } from '../../utils/statusContent';
 
 const { width: SW, height: SH } = Dimensions.get('window');
 // Full-SCREEN height (incl. system bars). The keyboard's endCoordinates.screenY
@@ -110,13 +117,37 @@ export default function StatusViewer({ navigation, route }) {
   // number → server-provided name. Same rule used across the status list.
   const { resolveName: resolveContactName, peerPrivacyOf } = useContactDirectory();
 
-  const [statuses, setStatuses]           = useState(initialStatuses);
-  const [currentIndex, setCurrentIndex]   = useState(Math.min(startIndex, Math.max(0, initialStatuses.length - 1)));
+  // Step 22: one slide per file (a status holding several files shows each).
+  // startIndex counts STATUSES, so map it to that status's first slide.
+  const [statuses, setStatuses]           = useState(() => expandStatusSlides(initialStatuses));
+  const [currentIndex, setCurrentIndex]   = useState(() => {
+    const target = initialStatuses[Math.min(startIndex, Math.max(0, initialStatuses.length - 1))];
+    const slides = expandStatusSlides(initialStatuses);
+    const at = target ? slides.findIndex((s) => String(s._id) === String(target._id)) : 0;
+    return Math.max(0, at);
+  });
+  // Server status ids already marked viewed / fetched in this viewer — the
+  // slides of one status must not send the view (or fetch viewers) twice.
+  const seenIdsRef = useRef(new Set());
   const [paused, setPaused]               = useState(false);
   // Video playback errors fall back to a timed slide instead of hanging/skipping.
   const [videoFailed, setVideoFailed]     = useState(false);
   const [showViewers, setShowViewers]     = useState(false);
   const [reportVisible, setReportVisible] = useState(false);
+  // Height of the bottom bar (reply / views+delete) — the caption sits just
+  // above it instead of at a fixed offset that the bar overlapped.
+  const [bottomBarH, setBottomBarH] = useState(0);
+  const onBottomBarLayout = useCallback((e) => {
+    const h = Math.round(e?.nativeEvent?.layout?.height || 0);
+    setBottomBarH((prev) => (Math.abs(prev - h) > 1 ? h : prev));
+  }, []);
+  // Step 23 — "Share to my status" (reshare) for a status whose owner allowed it.
+  const [reshareOpen, setReshareOpen]       = useState(false);
+  const reshareAudience = useStatusAudience('contacts', { enabled: reshareOpen });
+  const [reshareAllow, setReshareAllow]     = useState(false);
+  const [reshareCaption, setReshareCaption] = useState('');
+  const [reshareBusy, setReshareBusy]       = useState(false);
+  const [reshareError, setReshareError]     = useState('');
   const [activeTab, setActiveTab]         = useState('views'); // 'views' | 'likes'
   const panelSlide = useRef(new Animated.Value(SH)).current;
   const [showReply, setShowReply]         = useState(false);
@@ -220,21 +251,17 @@ export default function StatusViewer({ navigation, route }) {
   // the TOP LEVEL of the status object for OTHER users' statuses (/feed endpoint
   // and the socket fan-out). Resolve from BOTH shapes so others' statuses render
   // and gate the progress bar correctly instead of being skipped over a blank.
-  const currentMediaItem = currentStatus?.mediaItems?.[0] || null;
-  const currentMediaType =
-    currentMediaItem?.mediaType || currentStatus?.mediaType || currentStatus?.type
-    || (currentStatus?.textContent ? 'text' : null);
-  const currentMediaUrl =
-    currentMediaItem?.mediaUrl || currentStatus?.mediaUrl
-    || currentMediaItem?.thumbnailUrl || currentStatus?.thumbnailUrl || null;
-  const currentThumbUrl =
-    currentMediaItem?.thumbnailUrl || currentStatus?.thumbnailUrl
-    || currentMediaItem?.mediaUrl || currentStatus?.mediaUrl || null;
-  // Video needs a REAL video url — a webp thumbnail fed into <Video> errors
-  // instantly, which is exactly the "video status gets skipped" bug.
-  const currentVideoUrl =
-    currentMediaItem?.mediaUrl || currentStatus?.mediaUrl || null;
-  const videoUnplayable = currentMediaType === 'video' && (!currentVideoUrl || videoFailed);
+  // Step 21: ONE reading of the slide (utils/statusContent) — type, urls,
+  // file details — from both shapes.
+  const currentContent = resolveStatusContent(currentStatus);
+  const currentMediaType = currentStatus ? currentContent.kind : null;
+  const currentMediaUrl = currentContent.mediaUrl || currentContent.thumbUrl || null;
+  const currentThumbUrl = currentContent.thumbUrl || (currentMediaType === 'image' ? currentContent.mediaUrl : null) || null;
+  // Video/audio need a REAL media url — a webp thumbnail fed into <Video>
+  // errors instantly, which is exactly the "video status gets skipped" bug.
+  const currentVideoUrl = currentContent.mediaUrl || null;
+  const currentIsPlayable = currentContent.playable;
+  const videoUnplayable = currentIsPlayable && (!currentVideoUrl || videoFailed);
   // Image slide with NO url at all (e.g. a pre-fix statusPreview snapshot that
   // stored null URLs) — render an "unavailable" card on a normal 5s timed
   // slide instead of an infinite black screen with a stuck progress bar.
@@ -280,7 +307,9 @@ export default function StatusViewer({ navigation, route }) {
       animRef.current?.stop();
       return;
     }
-    const isVideo = currentMediaType === 'video';
+    // Audio plays through the same player as video: wait for it, then play
+    // to the end (Step 21).
+    const isVideo = currentMediaType === 'video' || currentMediaType === 'audio';
     const needsMedia = currentMediaType === 'image' || isVideo;
     // A broken/missing video url falls back to a normal 5s timed slide (with
     // the thumbnail showing) — never an instant skip, never a forever-hang.
@@ -388,6 +417,9 @@ export default function StatusViewer({ navigation, route }) {
   // ── View + seed reactions on index change ──────────────────────────────────
   useEffect(() => {
     if (!currentStatus) return;
+    const sid = String(currentStatus._id);
+    if (seenIdsRef.current.has(sid)) return;
+    seenIdsRef.current.add(sid);
     if (!isMine) {
       dispatch(viewStatusAction(currentStatus._id));
       dispatch(seedReactionCache({
@@ -482,7 +514,9 @@ export default function StatusViewer({ navigation, route }) {
     pause();
     Alert.alert(
       'Delete Status',
-      'This status will be deleted for everyone.',
+      currentStatus?.slideOf?.total > 1
+        ? `These ${currentStatus.slideOf.total} files were posted together as one status, so all of them will be deleted for everyone.`
+        : 'This status will be deleted for everyone.',
       [
         { text: 'Cancel', style: 'cancel', onPress: resume },
         {
@@ -496,7 +530,7 @@ export default function StatusViewer({ navigation, route }) {
       ],
       { cancelable: false },
     );
-  }, [currentStatus?._id, dispatch, pause, resume, safeGoBack]);
+  }, [currentStatus?._id, currentStatus?.slideOf?.total, dispatch, pause, resume, safeGoBack]);
 
   const handleReport = useCallback(() => {
     pause();
@@ -507,6 +541,49 @@ export default function StatusViewer({ navigation, route }) {
     dispatch(hideStatusAction(currentStatus._id));
     setStatuses(prev => prev.filter(s => s._id !== currentStatus._id));
   }, [currentStatus?._id, dispatch]);
+
+  const reshareAllowed = canReshareStatus(currentStatus, { isMine, isBroadcast });
+  const reshareHasMedia = !!(currentStatus?.mediaItems || []).some((m) => m?.mediaUrl);
+
+  const openReshare = useCallback(() => {
+    pause();
+    // A multi-file status is one server status — start from its own caption.
+    const original = (initialStatuses || []).find((st) => String(st?._id) === String(currentStatus?._id));
+    setReshareCaption(String((original || currentStatus)?.caption || ''));
+    setReshareAllow(false);
+    setReshareError('');
+    setReshareOpen(true);
+  }, [pause, currentStatus, initialStatuses]);
+
+  const closeReshare = useCallback(() => {
+    if (reshareBusy) return;
+    setReshareOpen(false);
+    resume();
+  }, [reshareBusy, resume]);
+
+  const submitReshare = useCallback(async () => {
+    if (!currentStatus?._id || reshareBusy) return;
+    const err = audienceError(reshareAudience.audience);
+    if (err) { setReshareError(err); return; }
+    setReshareBusy(true);
+    setReshareError('');
+    try {
+      await statusServices.reshareStatus(String(currentStatus._id), {
+        ...audiencePayload(reshareAudience.audience),
+        allowSharing: reshareAllow,
+        ...(reshareHasMedia ? { caption: reshareCaption.trim() } : {}),
+      });
+      dispatch(fetchMyStatuses());
+      if (Platform.OS === 'android') ToastAndroid.show('Shared to your status', ToastAndroid.SHORT);
+      else Alert.alert('', 'Shared to your status');
+      setReshareOpen(false);
+      resume();
+    } catch (e) {
+      setReshareError(statusAudienceErrText(e, "Couldn't share this status"));
+    } finally {
+      setReshareBusy(false);
+    }
+  }, [currentStatus?._id, reshareBusy, reshareAudience.audience, reshareAllow, reshareHasMedia, reshareCaption, dispatch, resume]);
 
   const openOptions = useCallback(() => {
     pause();
@@ -530,21 +607,24 @@ export default function StatusViewer({ navigation, route }) {
       }
     } else {
       if (Platform.OS === 'ios') {
+        const opts = reshareAllowed ? ['Cancel', 'Share to my status', 'Report'] : ['Cancel', 'Report'];
         ActionSheetIOS.showActionSheetWithOptions(
-          { options: ['Cancel', 'Report'], cancelButtonIndex: 0, destructiveButtonIndex: 1 },
+          { options: opts, cancelButtonIndex: 0, destructiveButtonIndex: opts.length - 1 },
           (idx) => {
-            if (idx === 1) { handleReport(); return; }
+            if (opts[idx] === 'Share to my status') { openReshare(); return; }
+            if (opts[idx] === 'Report') { handleReport(); return; }
             resume(); // Cancel
           },
         );
       } else {
         Alert.alert('Status Options', '', [
+          ...(reshareAllowed ? [{ text: 'Share to my status', onPress: openReshare }] : []),
           { text: 'Report', style: 'destructive', onPress: handleReport },
           { text: 'Cancel', style: 'cancel',     onPress: resume },
         ], { cancelable: false });
       }
     }
-  }, [isMine, pause, resume, handleDelete, handleReport, openPanel]);
+  }, [isMine, pause, resume, handleDelete, handleReport, openPanel, reshareAllowed, openReshare]);
 
   const handleReact = useCallback((reactionType) => {
     if (!currentStatus) return;
@@ -727,10 +807,7 @@ export default function StatusViewer({ navigation, route }) {
   const likeActive = reactionData.myReaction === 'like';
 
   // Does the currently-visible slide play audio? Used to gate the mute icon.
-  const currentSlideIsAudible = (() => {
-    const t = currentStatus?.mediaItems?.[0]?.mediaType;
-    return t === 'video' || t === 'audio';
-  })();
+  const currentSlideIsAudible = currentContent.audible && !videoUnplayable;
 
   // ── Render content ────────────────────────────────────────────────────────
   // Backend schema:  status.mediaItems[0].mediaType / mediaUrl
@@ -864,13 +941,67 @@ export default function StatusViewer({ navigation, route }) {
           </View>
         );
       }
-      case 'audio':
+      case 'audio': {
+        const audioUrl = toSecureMediaUri(currentVideoUrl);
+        const sizeLabel = formatStatusFileSize(currentContent.fileSize);
         return (
-          <View style={[styles.textContent, { backgroundColor: '#2d3436' }]}>
-            <Ionicons name="musical-notes" size={60} color="#fff" />
-            <Text style={styles.audioLabel}>Audio Status</Text>
+          <View style={[styles.textContent, styles.audioContent]}>
+            <View style={styles.audioDisc}>
+              <Ionicons name="musical-notes" size={52} color="#fff" />
+            </View>
+            <Text style={styles.audioLabel}>Audio</Text>
+            {currentContent.fileName ? (
+              <Text style={styles.fileMeta} numberOfLines={1}>{currentContent.fileName}</Text>
+            ) : null}
+            {videoUnplayable ? (
+              <Text style={styles.fileMeta}>This audio can't be played</Text>
+            ) : (
+              <Ionicons
+                name={paused ? 'play-circle' : 'pause-circle'}
+                size={38}
+                color="rgba(255,255,255,0.85)"
+                style={styles.audioState}
+              />
+            )}
+            {sizeLabel ? <Text style={styles.fileMetaDim}>{sizeLabel}</Text> : null}
+            {/* Same player as video (expo-av plays audio files too), so the
+                progress bar, pause and mute behave exactly like a video. */}
+            {audioUrl && !videoFailed ? (
+              <Video
+                ref={videoRef}
+                source={{ uri: audioUrl }}
+                style={styles.hiddenPlayer}
+                shouldPlay={!paused}
+                isLooping={false}
+                isMuted={isMuted}
+                progressUpdateIntervalMillis={250}
+                onPlaybackStatusUpdate={onPlaybackStatusUpdate}
+                onError={() => { setVideoFailed(true); setMediaLoaded(true); }}
+                useNativeControls={false}
+              />
+            ) : null}
+            {showSpinner && !mediaLoaded && !videoUnplayable ? (
+              <ActivityIndicator color="#fff" style={styles.audioSpinner} />
+            ) : null}
           </View>
         );
+      }
+      case 'document': {
+        const sizeLabel = formatStatusFileSize(currentContent.fileSize);
+        const label = statusFileLabel(currentContent.fileName, currentContent.mimeType);
+        return (
+          <View style={[styles.textContent, styles.docContent]}>
+            <View style={styles.docCard}>
+              <View style={styles.docIcon}>
+                <Ionicons name="document-text" size={34} color="#fff" />
+                <Text style={styles.docExt}>{label}</Text>
+              </View>
+              <Text style={styles.docName} numberOfLines={2}>{currentContent.fileName || 'Document'}</Text>
+              {sizeLabel ? <Text style={styles.fileMetaDim}>{sizeLabel}</Text> : null}
+            </View>
+          </View>
+        );
+      }
       case 'link': {
         // Pure visual card — the actual tap target is rendered AFTER the
         // touchZones overlay (see openLinkOverlay below) so navigation taps
@@ -904,17 +1035,17 @@ export default function StatusViewer({ navigation, route }) {
         );
       }
       default:
-        // Fallback: show textContent if present, otherwise loading indicator
-        if (currentStatus?.textContent) {
-          return (
-            <View style={[styles.textContent, { backgroundColor: currentStatus.bgColor || '#026158' }]}>
-              <Text style={styles.textBody}>{currentStatus.textContent}</Text>
-            </View>
-          );
-        }
+        // A type this app can't show (the helper already turned plain text
+        // without a type into 'text'): say so on a normal timed slide — never
+        // an endless spinner, and never dressed up as a text status.
         return (
-          <View style={[styles.textContent, { backgroundColor: '#1a1a2e' }]}>
-            <ActivityIndicator color="#fff" size="large" />
+          <View style={styles.unavailableWrap}>
+            <Ionicons name="help-circle-outline" size={44} color="rgba(255,255,255,0.45)" />
+            <Text style={styles.unavailableText}>This status can't be shown in this version of the app</Text>
+            {/* caption has its own overlay below — only the body text here */}
+            {currentStatus.textContent ? (
+              <Text style={styles.unavailableCaption} numberOfLines={3}>{currentStatus.textContent}</Text>
+            ) : null}
           </View>
         );
     }
@@ -936,7 +1067,10 @@ export default function StatusViewer({ navigation, route }) {
 
       {/* Caption */}
       {currentStatus.caption && (
-        <View style={styles.captionOverlay}>
+        <View
+          style={[styles.captionOverlay, { bottom: (bottomBarH || Math.max(26, insets.bottom + 12) + 60) + 8 }]}
+          pointerEvents="none"
+        >
           <Text style={styles.captionText}>{currentStatus.caption}</Text>
         </View>
       )}
@@ -966,8 +1100,8 @@ export default function StatusViewer({ navigation, route }) {
 
       {/* Open-link CTA — rendered AFTER touchZones so the navigation overlay
           doesn't steal the tap. Only shown for link-type statuses. */}
-      {currentStatus.mediaItems?.[0]?.mediaType === 'link' && (() => {
-        const linkHref = currentStatus.ogMetadata?.url || currentStatus.textContent;
+      {currentMediaType === 'link' && (() => {
+        const linkHref = currentContent.linkUrl;
         if (!linkHref) return null;
         const openLink = () => {
           pause();
@@ -987,6 +1121,26 @@ export default function StatusViewer({ navigation, route }) {
           </View>
         );
       })()}
+
+      {/* Document "Open" — same placement as Open Link (above the tap zones).
+          Opens the file in the phone's viewer/browser and pauses the story. */}
+      {currentMediaType === 'document' && currentContent.mediaUrl ? (
+        <View style={styles.openLinkOverlay} pointerEvents="box-none">
+          <TouchableOpacity
+            style={styles.openLinkBtn}
+            activeOpacity={0.85}
+            onPress={() => {
+              pause();
+              Linking.openURL(toSecureMediaUri(currentContent.mediaUrl))
+                .catch(() => Alert.alert('Cannot open file', "This file can't be opened on this phone."));
+            }}
+            accessibilityLabel="Open document"
+          >
+            <Ionicons name="open-outline" size={16} color="#fff" />
+            <Text style={styles.openLinkBtnText}>Open</Text>
+          </TouchableOpacity>
+        </View>
+      ) : null}
 
       {/* Progress bars */}
       <View style={[styles.progressContainer, { top: insets.top + 6 }]}>
@@ -1050,6 +1204,7 @@ export default function StatusViewer({ navigation, route }) {
             </View>
             <Text style={styles.headerTime}>
               {isBroadcast ? 'Official update' : ''}{isBroadcast ? '  ·  ' : ''}{timeAgo(currentStatus.createdAt)}
+              {isResharedStatus(currentStatus) ? ' · Reshared' : ''}
             </Text>
           </View>
         </TouchableOpacity>
@@ -1070,9 +1225,15 @@ export default function StatusViewer({ navigation, route }) {
           </TouchableOpacity>
         )}
 
-        {/* Options only in header for owner; non-owner gets it in the bottom bar */}
-        {isMine && (
-          <TouchableOpacity onPress={openOptions} style={styles.moreBtn}>
+        {/* Options: owner (delete / viewers) and others (share to my status /
+            report). Official broadcasts have no menu, like the web app. */}
+        {(isMine || !isBroadcast) && (
+          <TouchableOpacity
+            onPress={openOptions}
+            style={styles.moreBtn}
+            hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+            accessibilityLabel="Status options"
+          >
             <Ionicons name="ellipsis-vertical" size={20} color="#fff" />
           </TouchableOpacity>
         )}
@@ -1081,7 +1242,7 @@ export default function StatusViewer({ navigation, route }) {
       {/* Bottom bar — WhatsApp-style: no dark scrim, no pill tabs */}
       {isMine ? (
         /* ── Owner bottom: single-row Views/Likes summary + delete ── */
-        <View style={[styles.ownerBar, { paddingBottom: Math.max(26, insets.bottom + 12) }]}>
+        <View style={[styles.ownerBar, { paddingBottom: Math.max(26, insets.bottom + 12) }]} onLayout={onBottomBarLayout}>
           <TouchableOpacity
             style={styles.ownerSummary}
             activeOpacity={0.7}
@@ -1117,7 +1278,7 @@ export default function StatusViewer({ navigation, route }) {
         </View>
       ) : (
         /* ── Viewer bottom: rounded reply + heart, no background scrim ── */
-        <View style={[styles.viewerBar, { paddingBottom: Math.max(26, insets.bottom + 12) }]}>
+        <View style={[styles.viewerBar, { paddingBottom: Math.max(26, insets.bottom + 12) }]} onLayout={onBottomBarLayout}>
           {/* Reply: hidden entirely for official admin broadcasts; for normal
               statuses it respects the per-status allowReplies flag. */}
           {isBroadcast ? (
@@ -1398,6 +1559,40 @@ export default function StatusViewer({ navigation, route }) {
         </View>
       </Modal>
 
+      <StatusAudienceSheet
+        visible={reshareOpen}
+        onClose={closeReshare}
+        title="Share to my status"
+        audienceState={reshareAudience}
+        allowSharing={reshareAllow}
+        onAllowSharing={setReshareAllow}
+        footer={(
+          <View>
+            {reshareError ? <Text style={styles.reshareError}>{reshareError}</Text> : null}
+            <TouchableOpacity
+              style={[styles.reshareBtn, reshareBusy && styles.reshareBtnBusy]}
+              onPress={submitReshare}
+              disabled={reshareBusy}
+              accessibilityLabel="Share to my status"
+            >
+              {reshareBusy ? <ActivityIndicator color="#fff" /> : <Text style={styles.reshareBtnText}>Share</Text>}
+            </TouchableOpacity>
+          </View>
+        )}
+      >
+        {(sheetColors) => (reshareHasMedia ? (
+          <TextInput
+            value={reshareCaption}
+            onChangeText={setReshareCaption}
+            placeholder="Add a caption…"
+            placeholderTextColor="#8696A0"
+            maxLength={500}
+            style={[styles.reshareCaption, { color: sheetColors.txt }]}
+            accessibilityLabel="Reshare caption"
+          />
+        ) : null)}
+      </StatusAudienceSheet>
+
       <ReportBottomSheet
         visible={reportVisible}
         onClose={() => { setReportVisible(false); resume(); }}
@@ -1419,6 +1614,33 @@ const styles = StyleSheet.create({
   textContent: { flex: 1, justifyContent: 'center', alignItems: 'center', paddingHorizontal: 30 },
   textBody:    { fontSize: 24, color: '#fff', textAlign: 'center', fontFamily: 'Roboto-Medium', lineHeight: 34 },
   audioLabel:  { color: '#fff', marginTop: 12, fontSize: 16 },
+  audioContent: { backgroundColor: '#2d3436' },
+  audioDisc: {
+    width: 120, height: 120, borderRadius: 60,
+    backgroundColor: 'rgba(255,255,255,0.12)',
+    alignItems: 'center', justifyContent: 'center',
+  },
+  audioState: { marginTop: 18 },
+  audioSpinner: { marginTop: 14 },
+  hiddenPlayer: { width: 1, height: 1, opacity: 0, position: 'absolute' },
+  fileMeta: { color: 'rgba(255,255,255,0.85)', fontSize: 14, marginTop: 8, paddingHorizontal: 32, textAlign: 'center' },
+  fileMetaDim: { color: 'rgba(255,255,255,0.6)', fontSize: 12, marginTop: 6 },
+  docContent: { backgroundColor: '#1f2a33' },
+  docCard: {
+    width: SW * 0.72,
+    borderRadius: 18,
+    paddingVertical: 28,
+    paddingHorizontal: 20,
+    backgroundColor: 'rgba(255,255,255,0.08)',
+    alignItems: 'center',
+  },
+  docIcon: {
+    width: 72, height: 84, borderRadius: 12,
+    backgroundColor: '#3b82f6',
+    alignItems: 'center', justifyContent: 'center',
+  },
+  docExt: { color: '#fff', fontSize: 11, fontWeight: '700', marginTop: 2 },
+  docName: { color: '#fff', fontSize: 16, fontWeight: '600', marginTop: 14, textAlign: 'center' },
   // Kept for legacy references (e.g. link type if extended later).
   mediaContent:{ flex: 1, width: SW },
   // WhatsApp-style full-bleed media container. Absolutely fills the screen so
@@ -1427,7 +1649,11 @@ const styles = StyleSheet.create({
   mediaFill:   { ...StyleSheet.absoluteFillObject },
   contentArea: { flex: 1 },
 
-  captionOverlay: { position: 'absolute', bottom: 80, left: 0, right: 0, backgroundColor: 'rgba(0,0,0,0.55)', padding: 12 },
+  captionOverlay: {
+    position: 'absolute', left: 12, right: 12,
+    backgroundColor: 'rgba(0,0,0,0.55)', borderRadius: 12,
+    paddingVertical: 10, paddingHorizontal: 14,
+  },
   captionText:    { color: '#fff', fontSize: 15, textAlign: 'center' },
 
   // Tap zones — WhatsApp asymmetric (30 % prev / 70 % next)
@@ -1689,4 +1915,16 @@ const styles = StyleSheet.create({
     shadowColor: '#03b0a2', shadowOffset: { width: 0, height: 3 }, shadowOpacity: 0.35, shadowRadius: 6,
     elevation: 4,
   },
+  reshareCaption: {
+    borderRadius: 12, paddingHorizontal: 14, paddingVertical: 10,
+    backgroundColor: 'rgba(134,150,160,0.16)', fontSize: 15,
+    marginBottom: 4,
+  },
+  reshareError: { color: '#f15c6d', fontSize: 12.5, marginTop: 8 },
+  reshareBtn: {
+    marginTop: 10, marginBottom: 4, height: 48, borderRadius: 24,
+    alignItems: 'center', justifyContent: 'center', backgroundColor: '#03b0a2',
+  },
+  reshareBtnBusy: { opacity: 0.6 },
+  reshareBtnText: { color: '#fff', fontSize: 15, fontFamily: 'Roboto-SemiBold' },
 });

@@ -18,7 +18,8 @@
  *   linkUrl         — string (link statuses)
  *   ogData          — { title, description, imageUrl, url }
  *   filtersApplied  — string[] of filter IDs used
- *   visibility      — 'contacts' | 'all'  (backend enum: all/contacts/except/only)
+ *   visibility      — initial audience 'contacts' | 'all'; the sheet adds
+ *                     except / only / closeFriends + Allow sharing (Step 23)
  */
 import React, { useState, useCallback, useRef, useEffect } from 'react';
 import {
@@ -37,6 +38,11 @@ import { statusServices } from '../../Redux/Services/Status/Status.Services';
 import { useTheme } from '../../contexts/ThemeContext';
 import useStatusSettings from '../../hooks/useStatusSettings';
 import { STATUS_TYPE, STATUS_SPACE, STATUS_RADIUS } from './_statusDesign';
+import StatusAudienceSheet from '../../components/StatusAudienceSheet';
+import useStatusAudience from '../../hooks/useStatusAudience';
+import {
+  audienceOption, audienceLabel, audienceError, audiencePayload,
+} from '../../utils/statusAudience';
 
 const { width: SW } = Dimensions.get('window');
 // Full-SCREEN height (incl. system bars) — the keyboard's endCoordinates.screenY
@@ -44,21 +50,6 @@ const { width: SW } = Dimensions.get('window');
 // SCREEN height, not the window height (smaller in Android edge-to-edge mode).
 const SCREEN_H = Dimensions.get('screen').height;
 
-// Backend enum: ['all', 'contacts', 'except', 'only']
-const VISIBILITY_OPTIONS = [
-  {
-    id: 'contacts',
-    label: 'My Contacts',
-    icon: 'people-outline',
-    hint: 'Only people saved in your contacts',
-  },
-  {
-    id: 'all',
-    label: 'Everyone',
-    icon: 'globe-outline',
-    hint: 'Contacts + people you have chatted with',
-  },
-];
 
 // Animated upload progress bar — smooth fill, glowing leading cap, and a
 // looping shimmer sweep. Pure RN Animated (no extra deps).
@@ -158,8 +149,20 @@ export default function StatusPreview({ navigation, route }) {
   // replace an item's file without going back to a separate editor screen.
   const [items, setItems] = useState(routeItems);
 
+  // text/link statuses keep ONE caption; media gets one caption PER FILE
+  // (Step 22: every file is posted as its own status, like WhatsApp).
   const [caption, setCaption]       = useState(initialCaption);
-  const [visibility, setVisibility] = useState(initialVisibility);
+  const [captions, setCaptions]     = useState(() => routeItems.map((it, i) => (
+    it?.caption || (i === 0 ? initialCaption : '') || ''
+  )));
+  // Indexes already posted in this screen — a Retry after a partial failure
+  // posts only the rest, never a file twice.
+  const postedRef = useRef(new Set());
+  // Step 23 — audience (5 options, web contract) + "Allow sharing".
+  const audienceState = useStatusAudience(initialVisibility);
+  const { audience } = audienceState;
+  const [allowSharing, setAllowSharing] = useState(false);
+  const [audienceOpen, setAudienceOpen] = useState(false);
   const [posting, setPosting]       = useState(false);
   const [progress, setProgress]     = useState({ current: 0, total: items.length || 1, percent: 0 });
   const [currentPreview, setCurrentPreview] = useState(0);
@@ -194,6 +197,7 @@ export default function StatusPreview({ navigation, route }) {
   }, []);
 
   const totalItems = items.length;
+  const isMediaPost = statusType !== 'text' && statusType !== 'link' && totalItems > 0;
 
   // ── In-screen image editor (crop / rotate / text) ──────────────────────────
   // Opens the current image item in StatusImageEditor and swaps in the edited
@@ -245,7 +249,10 @@ export default function StatusPreview({ navigation, route }) {
   useEffect(() => {
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
       if (!postingRef.current) return false;
-      Alert.alert('Cancel upload?', 'Your status has not been posted yet.', [
+      const done = postedRef.current.size;
+      Alert.alert('Cancel upload?', done > 0
+        ? `${done} of ${items.length} are already posted and will stay on your status.`
+        : 'Your status has not been posted yet.', [
         { text: 'Keep uploading', style: 'cancel' },
         {
           text: 'Cancel',
@@ -259,10 +266,81 @@ export default function StatusPreview({ navigation, route }) {
       return true;
     });
     return () => sub.remove();
-  }, [cancelUpload, navigation]);
+  }, [cancelUpload, navigation, items.length]);
 
   // On unmount, make sure no orphaned request keeps draining bandwidth.
   useEffect(() => () => cancelUpload('unmount'), [cancelUpload]);
+
+  // After posting, drop the user on the Status tab (not the chat list).
+  // `ChatList` is the bottom-tab navigator; `StatusTab` is StatusList in it.
+  const goToStatusTab = useCallback(() => {
+    navigation.reset({
+      index: 0,
+      routes: [{ name: 'ChatList', state: { index: 0, routes: [{ name: 'StatusTab' }] } }],
+    });
+  }, [navigation]);
+
+  // Upload ONE file and return its mediaItem for createStatus.
+  const uploadOneItem = useCallback(async (item, i) => {
+    const ext  = item.uri.split('.').pop()?.split('?')[0] || (item.type === 'video' ? 'mp4' : 'jpg');
+    const fd   = new FormData();
+    fd.append('files', {
+      uri:  item.uri,
+      name: `status_${Date.now()}_${i}.${ext}`,
+      type: item.mimeType || (item.type === 'video' ? `video/${ext}` : `image/${ext}`),
+    });
+
+    // One transient failure (network blip) used to kill the whole post.
+    // Retry each item once before giving up; user aborts are never retried.
+    let uploadRes;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        uploadRes = await statusServices.uploadStatusMedia(fd, {
+          signal: abortRef.current.signal,
+          // Videos can be much larger than the default 30s timeout allows.
+          timeoutMs: item.type === 'video' ? 300000 : 60000,
+          onProgress: (percent) => {
+            setProgress((p) => ({ ...p, percent }));
+          },
+        });
+        break;
+      } catch (err) {
+        if (abortRef.current?.signal?.aborted || attempt === 1) throw err;
+        await new Promise((r) => setTimeout(r, 1200));
+        setProgress((p) => ({ ...p, percent: 0 }));
+      }
+    }
+
+    if (abortRef.current?.signal?.aborted) {
+      throw Object.assign(new Error('Upload cancelled'), { name: 'AbortError' });
+    }
+
+    const rawData = uploadRes?.data;
+    const media   = Array.isArray(rawData) ? rawData[0] : rawData;
+    if (!media || (!media.mediaUrl && !media.url)) {
+      throw new Error(`Upload failed for item ${i + 1}`);
+    }
+
+    // Forward the full storage metadata the upload returns. Without
+    // mediaKey + mediaStorageType the backend's transformStatusUrls() can't
+    // re-sign the URL on later fetches, so the initial pre-signed S3 URL
+    // expires (~1h) and the status stops rendering.
+    return {
+      mediaType:        item.type,
+      mediaUrl:         media.mediaUrl || media.url,
+      mediaKey:         media.mediaKey || null,
+      mediaStorageType: media.storageType || media.mediaStorageType || 'local',
+      thumbnailUrl:     media.thumbnailUrl || null,
+      thumbnailKey:     media.thumbnailKey || null,
+      duration:         media.duration || item.duration || null,
+      width:            media.width  || item.width  || 0,
+      height:           media.height || item.height || 0,
+      mimeType:         media.mediaMeta?.mimeType     || item.mimeType || null,
+      fileSize:         media.mediaMeta?.fileSize     || null,
+      originalName:     media.mediaMeta?.originalName || null,
+      order:            0,
+    };
+  }, []);
 
   // ── Upload + create ──────────────────────────────────────────────────────
   const handlePost = useCallback(async () => {
@@ -276,6 +354,15 @@ export default function StatusPreview({ navigation, route }) {
       if (!check.ok) return Alert.alert('Cannot post', check.message);
     }
 
+    const audErr = audienceError(audience);
+    if (audErr) {
+      Alert.alert('Choose who can see this', audErr, [
+        { text: 'OK', onPress: () => setAudienceOpen(true) },
+      ]);
+      return;
+    }
+    const common = { ...audiencePayload(audience), allowSharing, allowDownload: false };
+
     postingRef.current = true;
     setPosting(true);
     abortRef.current = new AbortController();
@@ -286,7 +373,7 @@ export default function StatusPreview({ navigation, route }) {
           textContent,
           bgColor: backgroundColor,
           caption: caption.trim() || null,
-          visibility,
+          ...common,
         })).unwrap();
       } else if (statusType === 'link') {
         // Explicit link type — backend's mediaItem schema enum includes
@@ -298,103 +385,48 @@ export default function StatusPreview({ navigation, route }) {
           textContent: linkUrl,
           ogMetadata:  ogData || null,
           caption:     caption.trim() || null,
-          visibility,
+          ...common,
         })).unwrap();
       } else {
-        // Media — upload each item then send assembled mediaItems[]
-        const mediaItems = [];
-        for (let i = 0; i < items.length; i++) {
-          setProgress({ current: i + 1, total: items.length, percent: 0 });
-          const item = items[i];
-          const ext  = item.uri.split('.').pop()?.split('?')[0] || (item.type === 'video' ? 'mp4' : 'jpg');
-          const fd   = new FormData();
-          fd.append('files', {
-            uri:  item.uri,
-            name: `status_${Date.now()}_${i}.${ext}`,
-            type: item.mimeType || (item.type === 'video' ? `video/${ext}` : `image/${ext}`),
-          });
-
-          // One transient failure (network blip) used to kill the whole post
-          // — and orphan every already-uploaded item. Retry each item once
-          // before giving up; user aborts are never retried.
-          let uploadRes;
-          for (let attempt = 0; attempt < 2; attempt += 1) {
-            try {
-              uploadRes = await statusServices.uploadStatusMedia(fd, {
-                signal: abortRef.current.signal,
-                // Videos can be much larger than the default 30s timeout allows.
-                timeoutMs: item.type === 'video' ? 300000 : 60000,
-                onProgress: (percent) => {
-                  setProgress((p) => ({ ...p, percent }));
-                },
-              });
-              break;
-            } catch (err) {
-              if (abortRef.current?.signal?.aborted || attempt === 1) throw err;
-              await new Promise((r) => setTimeout(r, 1200));
-              setProgress((p) => ({ ...p, percent: 0 }));
-            }
-          }
-
-          if (abortRef.current?.signal?.aborted) {
-            throw Object.assign(new Error('Upload cancelled'), { name: 'AbortError' });
-          }
-
-          const rawData = uploadRes?.data;
-          const media   = Array.isArray(rawData) ? rawData[0] : rawData;
-          if (!media || (!media.mediaUrl && !media.url)) {
-            throw new Error(`Upload failed for item ${i + 1}`);
-          }
-
-          // Forward the full storage metadata the upload returns. Without
-          // mediaKey + mediaStorageType the backend's transformStatusUrls()
-          // can't re-sign the URL on later fetches, so in production the
-          // initial pre-signed S3 URL expires (~1h) and the status stops
-          // rendering. (storageType → mediaStorageType is the schema field name.)
-          mediaItems.push({
-            mediaType:        item.type,
-            mediaUrl:         media.mediaUrl || media.url,
-            mediaKey:         media.mediaKey || null,
-            mediaStorageType: media.storageType || media.mediaStorageType || 'local',
-            thumbnailUrl:     media.thumbnailUrl || null,
-            thumbnailKey:     media.thumbnailKey || null,
-            duration:         media.duration || item.duration || null,
-            width:            media.width  || item.width  || 0,
-            height:           media.height || item.height || 0,
-            mimeType:         media.mediaMeta?.mimeType     || item.mimeType || null,
-            fileSize:         media.mediaMeta?.fileSize     || null,
-            originalName:     media.mediaMeta?.originalName || null,
-            order:            i,
-          });
+        // Media — Step 22: EVERY file becomes its own status (WhatsApp), so
+        // each one is viewed, reacted to, replied to and deleted on its own.
+        // Files go one after another: upload, then create its status.
+        const total = items.length;
+        for (let i = 0; i < total; i++) {
+          if (postedRef.current.has(i)) continue;
+          setProgress({ current: i + 1, total, percent: 0 });
+          const mediaItem = await uploadOneItem(items[i], i);
+          await dispatch(createStatus({
+            mediaItems: [mediaItem],
+            caption: String(captions[i] || '').trim() || null,
+            ...common,
+          })).unwrap();
+          postedRef.current.add(i);
         }
-
-        await dispatch(createStatus({
-          mediaItems,
-          caption: caption.trim() || null,
-          visibility,
-        })).unwrap();
       }
 
       // After a successful post, drop the user on the Status tab (not the
       // chat list). `ChatList` is the bottom-tab navigator; `StatusTab` is
       // the StatusList screen inside it.
-      navigation.reset({
-        index: 0,
-        routes: [
-          {
-            name: 'ChatList',
-            state: {
-              index: 0,
-              routes: [{ name: 'StatusTab' }],
-            },
-          },
-        ],
-      });
+      goToStatusTab();
     } catch (err) {
-      if (err?.name === 'AbortError' || /cancel/i.test(err?.message || '')) {
+      const cancelled = err?.name === 'AbortError' || /cancel/i.test(err?.message || '');
+      const posted = postedRef.current.size;
+      const total = items.length;
+      if (posted > 0 && posted < total) {
+        // Some files are already live as their own statuses — say so, and let
+        // the user post only the rest.
+        const msg = cancelled
+          ? `${posted} of ${total} were already posted and stay on your status.`
+          : `Posted ${posted} of ${total}. The rest weren't posted.`;
+        Alert.alert(cancelled ? 'Upload cancelled' : 'Some files failed', msg, [
+          { text: 'Discard the rest', style: 'destructive', onPress: goToStatusTab },
+          ...(cancelled ? [] : [{ text: 'Retry', onPress: () => setTimeout(() => handlePostRef.current?.(), 0) }]),
+        ]);
+      } else if (cancelled) {
         // Silent on user-driven cancel — no scary toast.
       } else {
-        Alert.alert('Failed to post', err?.message || 'Please try again.');
+        Alert.alert('Failed to post', (typeof err === 'string' ? err : err?.message) || 'Please try again.');
       }
     } finally {
       postingRef.current = false;
@@ -403,8 +435,11 @@ export default function StatusPreview({ navigation, route }) {
     }
   }, [
     statusType, textContent, backgroundColor, linkUrl, ogData,
-    items, caption, visibility, dispatch, navigation, validateMediaList,
+    items, caption, captions, audience, allowSharing, dispatch, validateMediaList,
+    uploadOneItem, goToStatusTab,
   ]);
+  const handlePostRef = useRef(handlePost);
+  handlePostRef.current = handlePost;
 
   // ── Render preview content ────────────────────────────────────────────────
   const renderPreviewItem = ({ item, index }) => (
@@ -463,8 +498,7 @@ export default function StatusPreview({ navigation, route }) {
     );
   };
 
-  const currentVisibility =
-    VISIBILITY_OPTIONS.find(o => o.id === visibility) || VISIBILITY_OPTIONS[0];
+  const currentAudience = audienceOption(audience.visibility);
 
   return (
     <View style={[styles.container, { backgroundColor: '#000' }]}>
@@ -485,7 +519,7 @@ export default function StatusPreview({ navigation, route }) {
             <Text style={styles.postingEyebrow}>SENDING TO YOUR STORY</Text>
             <Text style={styles.postingTitle}>
               {totalItems > 1
-                ? `Uploading ${progress.current} of ${progress.total}`
+                ? `Posting ${progress.current} of ${progress.total}`
                 : 'Uploading…'}
             </Text>
 
@@ -605,8 +639,15 @@ export default function StatusPreview({ navigation, route }) {
             style={styles.captionInput}
             placeholder="Add a caption…"
             placeholderTextColor="rgba(255,255,255,0.6)"
-            value={caption}
-            onChangeText={setCaption}
+            value={isMediaPost ? (captions[currentPreview] || '') : caption}
+            onChangeText={(t) => {
+              if (!isMediaPost) { setCaption(t); return; }
+              setCaptions((prev) => {
+                const next = prev.slice();
+                next[currentPreview] = t;
+                return next;
+              });
+            }}
             maxLength={500}
             multiline
           />
@@ -615,16 +656,14 @@ export default function StatusPreview({ navigation, route }) {
         {/* Send row */}
         <View style={styles.sendRow}>
           <TouchableOpacity
-            onPress={() => {
-              const idx = VISIBILITY_OPTIONS.findIndex(o => o.id === visibility);
-              const next = VISIBILITY_OPTIONS[(idx + 1) % VISIBILITY_OPTIONS.length];
-              setVisibility(next.id);
-            }}
+            onPress={() => { Keyboard.dismiss(); setAudienceOpen(true); }}
+            disabled={posting}
             activeOpacity={0.8}
             style={styles.visPill}
+            accessibilityLabel={`Visible to: ${audienceLabel(audience)}`}
           >
-            <Ionicons name={currentVisibility.icon} size={15} color="#fff" />
-            <Text style={styles.visPillText} numberOfLines={1}>{currentVisibility.label}</Text>
+            <Ionicons name={currentAudience.icon} size={15} color="#fff" />
+            <Text style={styles.visPillText} numberOfLines={1}>{audienceLabel(audience)}</Text>
             <Ionicons name="chevron-up" size={14} color="rgba(255,255,255,0.7)" />
           </TouchableOpacity>
 
@@ -632,6 +671,7 @@ export default function StatusPreview({ navigation, route }) {
             onPress={handlePost}
             disabled={posting}
             activeOpacity={0.85}
+            accessibilityLabel="Post status"
             style={[styles.sendFab, { backgroundColor: theme.colors.themeColor, opacity: posting ? 0.6 : 1 }]}
           >
             {posting ? (
@@ -642,6 +682,14 @@ export default function StatusPreview({ navigation, route }) {
           </TouchableOpacity>
         </View>
       </View>
+
+      <StatusAudienceSheet
+        visible={audienceOpen}
+        onClose={() => setAudienceOpen(false)}
+        audienceState={audienceState}
+        allowSharing={allowSharing}
+        onAllowSharing={setAllowSharing}
+      />
 
       {/* In-screen image editor (crop / rotate / text) */}
       <StatusImageEditor
