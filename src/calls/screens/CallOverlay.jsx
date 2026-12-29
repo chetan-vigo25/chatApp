@@ -23,6 +23,7 @@ import CallMiniBanner from '../components/CallMiniBanner';
 import AddParticipantSheet from '../components/AddParticipantSheet';
 import ConferenceAddPeopleSheet from '../components/ConferenceAddPeopleSheet';
 import { setChromeVisible, useChromeVisible, useStageFocused } from './callChromeStore';
+import { firstPhone } from '../../utils/phoneText';
 
 // Soft dark fade behind the video call's top bar (WhatsApp style), so the
 // white name / timer / buttons read on any picture without a hard-edged band
@@ -299,7 +300,7 @@ export default function CallOverlay() {
 
   const peer = call?.peer || {};
   // Saved contact name > mobile number > backend name.
-  const peerDisplayName = resolveName(peer?.id, peer?.name, peer?.mobile || peer?.phone || peer?.mobileNumber, peerPrivacyOf(peer)) || peer?.name || 'Unknown';
+  const peerDisplayName = resolveName(peer?.id, peer?.name, firstPhone(peer?.mobile, peer?.phone, peer?.mobileNumber), peerPrivacyOf(peer)) || peer?.name || 'Unknown';
   // The peer's public "@handle", shown as a secondary line under their name.
   // Null when they have none, or when the name IS the handle already — a peer
   // who hides their details resolves to it, and printing it twice says nothing.

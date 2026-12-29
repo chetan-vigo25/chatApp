@@ -6,6 +6,7 @@ import { Ionicons, MaterialIcons } from '@expo/vector-icons';
 import { useTheme } from '../../contexts/ThemeContext';
 import CallAvatar from './CallAvatar';
 import { peerHidesContact } from '../../services/contactNameStore';
+import { firstPhone } from '../../utils/phoneText';
 
 /**
  * Incoming-call screen body — WhatsApp style:
@@ -102,7 +103,7 @@ export default function IncomingCallCard({
         <View style={styles.mediaRow}>
           <Ionicons name={isVideo ? 'videocam' : 'call'} size={15} color={onBgSoft} />
           <Text style={[styles.mediaText, { color: onBgSoft }]}>
-            {(!peerHidesContact(peer?.id, peer) && (peer?.mobile || peer?.phone)) || (isVideo ? 'Incoming video call' : 'Incoming voice call')}
+            {(!peerHidesContact(peer?.id, peer) && firstPhone(peer?.mobile, peer?.phone)) || (isVideo ? 'Incoming video call' : 'Incoming voice call')}
           </Text>
         </View>
       </View>

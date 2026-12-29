@@ -10,6 +10,9 @@ import { PermissionsGate } from "../features/permissions";
 import UserAgree from "../screens/UserAgree";
 import Login from "../screens/Login";
 import LoginEmail from "../screens/LoginEmail";
+import SignupUsername from "../screens/SignupUsername";
+import ForgotPasswordUsername from "../screens/ForgotPasswordUsername";
+import AccountRecovery from "../screens/profiles/AccountRecovery";
 import Otp from "../screens/Otp";
 import AccountStatus from "../screens/AccountStatus";
 // Step 29: the ChatScreen route goes through the chat-lock gate (one check
@@ -152,6 +155,8 @@ export default function RootNavigator() {
           <Stack.Screen name="UserAgree" component={UserAgree} />
           <Stack.Screen name="Login" component={Login} />
           <Stack.Screen name="LoginEmail" component={LoginEmail} />
+          <Stack.Screen name="SignupUsername" component={SignupUsername} />
+          <Stack.Screen name="ForgotPasswordUsername" component={ForgotPasswordUsername} />
           <Stack.Screen name="Otp" component={Otp} />
           <Stack.Screen name="AccountStatus" component={AccountStatus} options={{ gestureEnabled: false }} />
           <Stack.Screen name="SyncScreen" component={SyncScreen} />
@@ -195,6 +200,7 @@ export default function RootNavigator() {
           <Stack.Screen name="ChatAutoDownload" component={ChatAutoDownload} />
           <Stack.Screen name="ChatMediaGallery" component={ChatMediaGallery} />
           <Stack.Screen name="PrivacyAccount" component={PrivacyAccount} />
+          <Stack.Screen name="AccountRecovery" component={AccountRecovery} />
           <Stack.Screen name="BlockedContacts" component={BlockedContacts} />
           <Stack.Screen name="DeleteAccount" component={DeleteAccount} />
           <Stack.Screen name="HelpSupport" component={HelpSupport} />

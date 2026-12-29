@@ -3,6 +3,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { loadContactNames, resolveDisplayName as resolveCanonicalName } from '../services/contactNameStore';
 import { createKeyedSerial } from '../utils/keyedSerial';
 import { buildAndroidMessageActions, supportsInlineActions } from '../utils/messagePushPolicy';
+import { firstPhone } from '../utils/phoneText';
 
 /**
  * WhatsApp-style message notifications (Android) via notifee's MessagingStyle.
@@ -123,7 +124,7 @@ const displayGroupedMessageUnlocked = async (notifee, chatId, data) => {
   const senderHidesContact = String(data?.senderHideContact ?? '') === 'true';
   const senderName = locked ? 'Locked chat' : resolveCanonicalName({
     userId: data?.senderId,
-    phone: data?.senderMobile || data?.mobileNumber || null,
+    phone: firstPhone(data?.senderMobile, data?.mobileNumber),
     pushName: serverSenderName,
     // The resolver puts this branch AFTER the saved-contact check and BEFORE the
     // number, so a sender who hides their number shows as "@handle" even if an

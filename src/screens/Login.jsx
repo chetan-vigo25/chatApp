@@ -226,7 +226,18 @@ export default function Login({ navigation }) {
             style={styles.altRow}
           >
             <Text style={[styles.altText, { color: secondaryText }]}>or </Text>
-            <Text style={[styles.altLink, { color: link }]}>sign in with username</Text>
+            <Text style={[styles.altLink, { color: theme.colors.themeColor }]}>sign in with username</Text>
+          </TouchableOpacity>
+          {/* Step 32 */}
+          <TouchableOpacity
+            onPress={() => navigation?.navigate?.('SignupUsername')}
+            activeOpacity={0.7}
+            style={styles.altRow}
+            accessibilityRole="button"
+            accessibilityLabel="Create account with username"
+          >
+            <Text style={[styles.altText, { color: secondaryText }]}>new here? </Text>
+            <Text style={[styles.altLink, { color: theme.colors.themeColor }]}>create account with username</Text>
           </TouchableOpacity>
 
           <TouchableOpacity

@@ -7,6 +7,7 @@ import { Platform, NativeModules } from 'react-native';
 import { v4 as uuidGen } from 'uuid';
 import { markCallEvent } from '../diagnostics/callDiagnostics';
 import { kv } from '../../services/kvStorage';
+import { firstPhone } from '../../utils/phoneText';
 
 /**
  * Native phone-call UI bridge (CallKit on iOS / ConnectionService on Android)
@@ -548,7 +549,7 @@ export const callKitIdentity = ({ peer, isGroup = false, groupName = null, hides
     return { handle: name, handleType: 'generic', name };
   }
   const name = (peer && peer.name) || 'TalksTry';
-  const mobile = !hidesContact && peer ? (peer.mobile || peer.mobileNumber || peer.phone || null) : null;
+  const mobile = !hidesContact && peer ? firstPhone(peer.mobile, peer.mobileNumber, peer.phone) : null;
   if (mobile && digitsOf(mobile).length >= 7) {
     const m = String(mobile).trim();
     return { handle: m.startsWith('+') ? m : digitsOf(m), handleType: 'number', name };

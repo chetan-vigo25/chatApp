@@ -49,7 +49,7 @@ function showToast(message) {
   else Alert.alert('', message);
 }
 
-export default function LoginEmail({ navigation }) {
+export default function LoginEmail({ navigation, route }) {
   const { theme, isDarkMode } = useTheme();
   const deviceInfo = useDeviceInfo();
   const dispatch = useDispatch();
@@ -89,6 +89,15 @@ export default function LoginEmail({ navigation }) {
     }, 1000);
     return () => clearInterval(timer);
   }, [twoSv]);
+
+  // Step 34: back from "Forgot password?" with the username prefilled.
+  const prefillUsername = route?.params?.username;
+  useEffect(() => {
+    if (typeof prefillUsername === 'string' && prefillUsername) {
+      setUsername(prefillUsername);
+      setPassword('');
+    }
+  }, [prefillUsername]);
 
   useEffect(() => {
     AsyncStorage.getItem('fcmToken').then(setFcmToken).catch(() => {});
@@ -317,6 +326,7 @@ export default function LoginEmail({ navigation }) {
                 autoCapitalize="none"
                 autoCorrect={false}
                 autoComplete="username"
+                accessibilityLabel="Username"
                 textContentType="username"
                 returnKeyType="next"
               />
@@ -341,6 +351,7 @@ export default function LoginEmail({ navigation }) {
                 autoCapitalize="none"
                 autoCorrect={false}
                 autoComplete="password"
+                accessibilityLabel="Password"
                 textContentType="password"
                 returnKeyType="done"
                 onSubmitEditing={handleSubmit}
@@ -359,6 +370,16 @@ export default function LoginEmail({ navigation }) {
                 <Text style={styles.errorText}>{passwordErrorText}</Text>
               </View>
             ) : null}
+            {/* Step 34 */}
+            <TouchableOpacity
+              onPress={() => navigation?.navigate('ForgotPasswordUsername', { username: username.trim().replace(/^@+/, '').toLowerCase() })}
+              activeOpacity={0.7}
+              style={styles.forgotLink}
+              accessibilityRole="button"
+              accessibilityLabel="Forgot password?"
+            >
+              <Text style={[styles.altBtnText, { color: theme.colors.themeColor }]}>Forgot password?</Text>
+            </TouchableOpacity>
               </>
             )}
           </Animated.View>
@@ -407,6 +428,8 @@ export default function LoginEmail({ navigation }) {
             onPress={handleSubmit}
             disabled={!isFormValid || isSubmitting}
             activeOpacity={0.85}
+            accessibilityRole="button"
+            accessibilityLabel="Sign in"
             style={[styles.cta, { backgroundColor: isFormValid ? accent : disabledBtn }]}
           >
             {isSubmitting ? (
@@ -430,6 +453,19 @@ export default function LoginEmail({ navigation }) {
             <Ionicons name="call-outline" size={18} color={accent} />
             <Text style={[styles.altBtnText, { color: accent }]}>Continue with phone</Text>
           </TouchableOpacity>
+
+          {/* Step 32 */}
+          <TouchableOpacity
+            onPress={() => navigation?.navigate('SignupUsername')}
+            activeOpacity={0.75}
+            style={styles.backLink}
+            accessibilityRole="button"
+            accessibilityLabel="Create account with username"
+          >
+            <Text style={[styles.altBtnText, { color: secondaryText }]}>
+              New here? <Text style={{ color: theme.colors.themeColor }}>Create account with username</Text>
+            </Text>
+          </TouchableOpacity>
             </>
           )}
 
@@ -444,6 +480,7 @@ export default function LoginEmail({ navigation }) {
 
 const styles = StyleSheet.create({
   root: { flex: 1 },
+  forgotLink: { alignSelf: 'flex-end', paddingVertical: 12, paddingLeft: 12 },
   flex: { flex: 1 },
 
   topBar: {

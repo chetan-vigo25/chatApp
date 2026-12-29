@@ -217,6 +217,100 @@ export async function resend2svService(payload) {
     }
 }
 
+// ── Step 32: username signup (APP_HANDOFF_2026-12-23 §2) ──────────────────────
+// Both resolve the server body; rejections carry { errorCode, statusCode,
+// retryAfterSeconds?, network? }. Neither ever logs the password or the
+// recovery code (apiCall { silent } logs only status + url).
+const signupError = (err) => {
+  const body = err && typeof err === 'object' ? err : {};
+  const data = body.data && typeof body.data === 'object' ? body.data : {};
+  const errorCode = body.errorCode || data.errorCode || null;
+  const retry = Number(body.retryAfter ?? data.retryAfter ?? body.retryAfterSeconds ?? data.retryAfterSeconds);
+  return {
+    errorCode: errorCode || (body.statusCode === 429 ? 'RATE_LIMITED' : null),
+    statusCode: body.statusCode || null,
+    retryAfterSeconds: Number.isFinite(retry) ? retry : null,
+    network: !errorCode && !body.statusCode,
+  };
+};
+
+/** { available, code, message } — debounce callers (60/min per network). */
+export async function usernameAvailableService(userName) {
+  try {
+    const response = await apiCall("POST", "user/auth/username-available", { userName }, { silent: true });
+    const d = response?.data && typeof response.data === 'object' ? response.data : {};
+    return { available: d.available === true, code: d.code || null, message: d.message || null };
+  } catch (error) {
+    return Promise.reject(signupError(error));
+  }
+}
+
+/** The login response + data.userName + data.recoveryCode. */
+export async function signupService({ userName, password, fullName, device }) {
+  try {
+    const body = { userName, password, device };
+    if (fullName) body.fullName = fullName;
+    const response = await apiCall("POST", "user/auth/signup", body, { silent: true });
+    if (response?.statusCode && response.statusCode !== 200 && response.statusCode !== 201) {
+      return Promise.reject(signupError(response));
+    }
+    return response;
+  } catch (error) {
+    return Promise.reject(signupError(error));
+  }
+}
+
+// ── Step 34: account recovery (APP_HANDOFF_2026-12-23 §2) ────────────────────
+// Every call resolves the server body's `data` (an object) and rejects with
+// signupError(...). Codes, passwords and emails are never logged: apiCall
+// { silent } logs only the status + url.
+const recoveryPost = async (endpoint, body) => {
+  try {
+    const response = await apiCall("POST", endpoint, body, { silent: true });
+    if (response?.statusCode && response.statusCode !== 200 && response.statusCode !== 201) {
+      return Promise.reject(signupError(response));
+    }
+    return response?.data && typeof response.data === 'object' ? response.data : {};
+  } catch (error) {
+    return Promise.reject(signupError(error));
+  }
+};
+
+/** Signed out. → { recoveryCode } = the NEXT code (the used one is dead). All sessions end. */
+export const recoverWithCodeService = ({ userName, recoveryCode, newPassword }) =>
+  recoveryPost("user/auth/recover", { userName, recoveryCode, newPassword });
+
+/** Signed in. → { recoveryCode }: a new code; the old one stops working. */
+export const newRecoveryCodeService = ({ password }) =>
+  recoveryPost("user/auth/recovery-code", { password });
+
+/** Signed in. Emails a 6-digit code to `email`. */
+export const sendRecoveryEmailCodeService = ({ email }) =>
+  recoveryPost("user/auth/recovery-email/send-code", { email });
+
+/** Signed in. The address is now the account's recovery email. */
+export const verifyRecoveryEmailService = ({ email, code }) =>
+  recoveryPost("user/auth/recovery-email/verify", { email, code });
+
+/** Signed out. Emails a reset code when the address belongs to an account (the answer never says which). */
+export const forgotPasswordService = ({ identifier }) =>
+  recoveryPost("user/auth/forgot-password", { identifier });
+
+/** The reset token from a verify-reset-otp answer (the field name isn't documented). */
+export const pickResetToken = (data) => {
+  const d = data && typeof data === 'object' ? data : {};
+  const t = d.resetToken || d.token || d.reset_token || (d.data && (d.data.resetToken || d.data.token));
+  return typeof t === 'string' && t ? t : null;
+};
+
+/** Signed out. → data carrying the reset token (see pickResetToken). */
+export const verifyResetOtpService = ({ identifier, otp }) =>
+  recoveryPost("user/auth/verify-reset-otp", { identifier, otp });
+
+/** Signed out. The server ignores unknown keys, so the token goes under both names it may read. */
+export const resetPasswordService = ({ identifier, resetToken, newPassword }) =>
+  recoveryPost("user/auth/reset-password", { identifier, resetToken, token: resetToken, newPassword });
+
 export const authServices = {
     generateOtp,
     verifyOtpService,

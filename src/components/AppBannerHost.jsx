@@ -25,6 +25,7 @@ import { displayGroupedMessage, isMessageGroupingAvailable } from '../firebase/m
 import { translateNotificationBody } from './Translate';
 import AppImage from './AppImage';
 import { isChatLocked } from '../services/chatLockStore';
+import { firstPhone } from '../utils/phoneText';
 
 // Preload the notification sound once at module level
 // Fallback only — the banner plays the DEVICE DEFAULT notification tone
@@ -99,7 +100,7 @@ const buildBannerModel = (payload = {}) => {
       || payload?.senderName || 'New Message',
     // Sender's number so this device can resolve its OWN saved-contact name and
     // fall back to the number when the sender isn't saved (matches the push).
-    senderMobile: model?.senderMobile || data?.senderMobile || payload?.senderMobile || null,
+    senderMobile: firstPhone(model?.senderMobile, data?.senderMobile, payload?.senderMobile),
     groupName: model?.groupName || data?.groupName || payload?.groupName
       || data?.chatName || payload?.chatName || '',
     groupAvatar: model?.groupAvatar || data?.groupAvatar || payload?.groupAvatar
@@ -789,7 +790,7 @@ export default function WhatsAppBannerHost() {
         || source?.senderName || 'New Message';
       // Backend attaches the receiver-resolved number on the receiver-bound emit
       // as `senderMobile` so this device can show it for an unsaved sender.
-      const senderMobile = data?.senderMobile || source?.senderMobile || null;
+      const senderMobile = firstPhone(data?.senderMobile, source?.senderMobile);
       const avatar = data?.sender?.profileImage || data?.sender?.profileImageUrl
         || data?.profileImage || data?.senderProfileImage || data?.senderImage
         || source?.profileImage || null;

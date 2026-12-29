@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import useContactDirectory from '../hooks/useContactDirectory';
 import ChatDatabase from '../services/ChatDatabase';
 import { publicHandleLabel } from '../services/contactNameStore';
+import { phoneText } from '../utils/phoneText';
 
 /**
  * useCallRoster — resolves a raw call roster into DISPLAY-READY participants.
@@ -42,7 +43,7 @@ export default function useCallRoster(participants, { connectedOnly = false } = 
     const all = Object.values(participants || {});
     const missing = all.filter((p) => p?.id
       && (!p.name || p.name === 'Member' || p.name === 'Unknown')
-      && !p.mobile
+      && !phoneText(p.mobile)
       && peerIdentityMap[p.id] === undefined);
     if (!missing.length) return undefined;
     let alive = true;

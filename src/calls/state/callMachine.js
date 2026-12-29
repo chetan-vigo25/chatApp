@@ -15,6 +15,7 @@
  *                       and is removed (or joined:false) when they leave.
  *   - `isGroup`       : peers.length > 1 (or an incoming call flagged as group).
  */
+import { phoneText, firstPhone, handleText } from '../../utils/phoneText';
 
 export const CALL_STATUS = {
   IDLE: 'idle',
@@ -361,7 +362,7 @@ export function callReducer(state, action) {
             ...existing,
             id,
             name: existing.name || invited.name || action.name || 'Unknown',
-            mobile: existing.mobile || invited.mobile || null,
+            mobile: firstPhone(existing.mobile, invited.mobile),
             avatar: existing.avatar || invited.avatar || action.avatar || null,
             joined: true,
             // They are here — clear any stale "Left" flag from an earlier exit.
@@ -378,8 +379,9 @@ export function callReducer(state, action) {
       if (!p || !p.id) return state;
       const id = String(p.id);
       if (state.participants[id]) return state;
-      const invitedName = p.name || p.mobile || p.phone || 'Member';
-      const invitedMobile = p.mobile || p.phone || null;
+      // Step 33: a username account's mobile is { code: null, number: null }.
+      const invitedName = p.name || firstPhone(p.mobile, p.phone) || handleText(p) || 'Member';
+      const invitedMobile = firstPhone(p.mobile, p.phone);
       return {
         ...state,
         peers: [...state.peers, { id, name: invitedName, mobile: invitedMobile, avatar: p.avatar || null }],
@@ -428,9 +430,9 @@ export function callReducer(state, action) {
         const prevRealName = prev.name && prev.name !== 'Member' && prev.name !== 'Unknown' ? prev.name : null;
         next[id] = {
           id,
-          name: prevRealName || rp.fullName || rp.mobileNumber
+          name: prevRealName || rp.fullName || phoneText(rp.mobileNumber)
             || (action.names && action.names[id]) || prev.name || 'Member',
-          mobile: rp.mobileNumber || prev.mobile || null,
+          mobile: firstPhone(rp.mobileNumber, prev.mobile),
           avatar: prev.avatar || rp.avatar || null,
           joined: rp.status === 'CONNECTED',
           confStatus: rp.status,

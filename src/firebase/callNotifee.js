@@ -2,6 +2,7 @@ import { Platform, DeviceEventEmitter } from 'react-native';
 import { requireOptionalNativeModule } from 'expo-modules-core';
 import { CALL_PUSH_EVENTS } from './callEvents';
 import { loadContactNames, resolveDisplayName as resolveCanonicalName, handleFromRedactedName } from '../services/contactNameStore';
+import { firstPhone } from '../utils/phoneText';
 
 /**
  * WhatsApp-style incoming-call notification for Android (background / killed /
@@ -440,7 +441,7 @@ export const displayIncomingCallNotifee = async (data) => {
   const resolvedCallerName = String(data?.callerDisplayName || '').trim()
     || resolveCanonicalName({
       userId: data?.callerId,
-      phone: data?.callerMobile || data?.senderMobile || null,
+      phone: firstPhone(data?.callerMobile, data?.senderMobile),
       pushName: callerPush,
       // Without this the chain falls from a withheld number to `callerPushName`,
       // the caller's own account name — which is what the handle replaces. This is
@@ -720,7 +721,7 @@ export const displayMissedCallNotification = async (data = {}) => {
     ? (data.groupName || data.callerName || 'Group call')
     : resolveCanonicalName({
         userId: data.callerId || data.senderId,
-        phone: data.callerMobile || data.senderMobile || null,
+        phone: firstPhone(data.callerMobile, data.senderMobile),
         pushName: data.callerPushName || data.callerName || data.senderName || data.title,
         // Same inference as the ringing notification above — a missed call must
         // not name the caller differently than the ring that produced it.

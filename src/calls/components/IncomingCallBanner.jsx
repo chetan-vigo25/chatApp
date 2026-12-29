@@ -10,6 +10,7 @@ import useContactDirectory from '../../hooks/useContactDirectory';
 import { CALL_STATUS } from '../state/callMachine';
 import CallAvatar from './CallAvatar';
 import nativeCall from '../services/nativeCallService';
+import { firstPhone } from '../../utils/phoneText';
 
 /**
  * WhatsApp-style compact incoming-call heads-up banner.
@@ -75,7 +76,7 @@ export default function IncomingCallBanner() {
   const isGroup = !!call?.isGroup;
   const displayName = isGroup
     ? (call?.groupName || 'Group call')
-    : (resolveName(peer?.id, peer?.name, peer?.mobile || peer?.phone || peer?.mobileNumber, peerPrivacyOf(peer)) || peer?.name || 'Unknown');
+    : (resolveName(peer?.id, peer?.name, firstPhone(peer?.mobile, peer?.phone, peer?.mobileNumber), peerPrivacyOf(peer)) || peer?.name || 'Unknown');
   const subtitle = isGroup
     ? `Incoming group ${isVideo ? 'video' : 'voice'} call`
     : (isVideo ? 'Incoming video call' : 'Incoming voice call');

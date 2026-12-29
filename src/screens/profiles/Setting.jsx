@@ -26,6 +26,7 @@ import ChatBackupService from '../../services/ChatBackupService';
 import VerifiedBadge from '../../components/VerifiedBadge';
 import { openCallReliability } from '../../calls/services/callReliability';
 import AppImage from '../../components/AppImage';
+import { useRecoveryEmailCard } from '../../utils/recoveryEmailCard';
 
 const AVATAR_COLORS = ['#6C5CE7', '#00B894', '#E17055', '#0984E3', '#E84393'];
 
@@ -38,6 +39,8 @@ export default function Setting({ navigation }) {
   const { profileData } = useSelector(state => state.profile);
   const { language } = useLanguage();
   const currentLanguage = getLanguage(language);
+  // Step 34: "Add a recovery email" for accounts with no phone number.
+  const recoveryCard = useRecoveryEmailCard(profileData);
 
   const [isBackingUp, setIsBackingUp] = useState(false);
   const [backupStatus, setBackupStatus] = useState('');
@@ -334,6 +337,29 @@ export default function Setting({ navigation }) {
           contentContainerStyle={styles.scrollContent}
         >
           {renderProfileCard()}
+          {recoveryCard.visible ? (
+            <View style={[styles.recoveryCard, { backgroundColor: accent + '14' }]}>
+              <TouchableOpacity
+                onPress={() => navigation.navigate('AccountRecovery', { start: 'email' })}
+                activeOpacity={0.7}
+                style={styles.recoveryMain}
+                accessibilityRole="button"
+                accessibilityLabel="Add a recovery email"
+              >
+                <Ionicons name="mail-outline" size={22} color={accent} />
+                <View style={styles.recoveryTextWrap}>
+                  <Text style={[styles.recoveryTitle, { color: primaryText }]}>Add a recovery email</Text>
+                  <Text style={[styles.recoverySub, { color: subText }]}>
+                    Your account has no phone number. An email lets you reset your password if you forget it.
+                  </Text>
+                </View>
+              </TouchableOpacity>
+              <TouchableOpacity onPress={recoveryCard.dismiss} hitSlop={10} style={styles.recoveryClose}
+                accessibilityRole="button" accessibilityLabel="Dismiss recovery email card">
+                <Ionicons name="close" size={18} color={subText} />
+              </TouchableOpacity>
+            </View>
+          ) : null}
 
           {/* All menu rows in one continuous list with equal spacing (WhatsApp
               style) — no per-section grouping gaps, no row dividers. */}
@@ -349,6 +375,12 @@ export default function Setting({ navigation }) {
 }
 
 const styles = StyleSheet.create({
+  recoveryCard: { flexDirection: 'row', alignItems: 'flex-start', borderRadius: 14, marginTop: 12, paddingLeft: 14, paddingRight: 8, paddingVertical: 12 },
+  recoveryMain: { flex: 1, flexDirection: 'row', alignItems: 'flex-start', gap: 12 },
+  recoveryTextWrap: { flex: 1 },
+  recoveryTitle: { fontFamily: 'Roboto-Medium', fontSize: 15.5 },
+  recoverySub: { fontFamily: 'Roboto-Regular', fontSize: 13, lineHeight: 18, marginTop: 3 },
+  recoveryClose: { padding: 4 },
   container: { flex: 1 },
   flex: { flex: 1 },
 

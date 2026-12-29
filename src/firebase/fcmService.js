@@ -24,6 +24,7 @@ import { isNotificationPromptHeld } from '../features/permissions/notificationPr
 import { translateNotificationBody } from '../components/Translate';
 import { loadContactNames, resolveDisplayName as resolveCallerName, handleFromRedactedName } from '../services/contactNameStore';
 import { hasAccessToken } from '../services/secureTokenStore';
+import { firstPhone } from '../utils/phoneText';
 
 // Cross-module events the call layer (CallProvider) listens to. Defined in
 // ./callEvents and re-exported here for back-compat with existing importers.
@@ -297,7 +298,7 @@ const presentIncomingCallNotification = async (data) => {
     await loadContactNames().catch(() => {});
     const name = resolveCallerName({
       userId: data?.callerId,
-      phone: data?.callerMobile || null,
+      phone: firstPhone(data?.callerMobile),
       pushName: data?.callerPushName || data?.callerName || data?.title,
       // Same two fields callNotifee's ring + missed-call notifications already
       // pass. Without them this notification alone fell from a withheld number

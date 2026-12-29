@@ -102,6 +102,12 @@ export default function PrivacyAccount({ navigation }) {
       onPress: () => navigation.navigate("UsernameEdit"),
     },
     {
+      icon: "key-outline",
+      label: "Account recovery",
+      subtitle: profile?.isEmailVerified && profile?.email ? "Recovery email added · recovery code" : "Recovery email and recovery code",
+      onPress: () => navigation.navigate("AccountRecovery"),
+    },
+    {
       icon: "person-remove-outline",
       label: "Blocked Contacts",
       subtitle: "Manage who you've blocked",

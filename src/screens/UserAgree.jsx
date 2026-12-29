@@ -79,8 +79,19 @@ export default function UserAgree({ navigation }) {
         <TouchableOpacity activeOpacity={0.7} disabled={!isAgreed} onPress={() => navigation.navigate('LoginEmail')} style={styles.footerLinkRow} >
           <Text style={[styles.footerLinkText, { color: colors.placeHolderTextColor }]}>
             Have a username?{' '}
-            <Text style={[styles.footerLinkAction, { color: isAgreed ? colors.themeColor : colors.borderColor }]}>
+            <Text style={[styles.footerLinkAction, { color: colors.themeColor, opacity: isAgreed ? 1 : 0.5 }]}>
               Login with Username
+            </Text>
+          </Text>
+        </TouchableOpacity>
+
+        {/* Step 32: new account without a phone number */}
+        <TouchableOpacity activeOpacity={0.7} disabled={!isAgreed} onPress={() => navigation.navigate('SignupUsername')}
+          style={styles.footerLinkRowTight} accessibilityRole="button" accessibilityLabel="Create account with username">
+          <Text style={[styles.footerLinkText, { color: colors.placeHolderTextColor }]}>
+            New here?{' '}
+            <Text style={[styles.footerLinkAction, { color: colors.themeColor, opacity: isAgreed ? 1 : 0.5 }]}>
+              Create account with username
             </Text>
           </Text>
         </TouchableOpacity>
@@ -178,6 +189,7 @@ const styles = StyleSheet.create({
     marginTop: 18,
     alignItems: 'center',
   },
+  footerLinkRowTight: { alignItems: 'center', paddingVertical: 8 },
   footerLinkText: {
     fontFamily: 'Roboto-Medium',
     fontSize: 13,

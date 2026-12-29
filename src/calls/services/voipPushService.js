@@ -3,6 +3,7 @@ import * as SecureStore from 'expo-secure-store';
 import { CALL_PUSH_EVENTS } from '../../firebase/callEvents';
 import { setVoipToken, setVoipEnv, clearVoipToken } from '../../Redux/Services/Socket/socket';
 import { deriveVoipEnv } from '../../utils/voipEnv';
+import { firstPhone } from '../../utils/phoneText';
 
 /**
  * iOS PushKit (VoIP) bridge. Works with the AppDelegate PushKit handler added by
@@ -94,7 +95,7 @@ const toCallData = (payload = {}) => ({
   // client resolve the ring label against this device's address book (saved
   // name → number → account name) instead of trusting a server-composed name.
   callerPushName: payload.callerPushName || null,
-  callerMobile: payload.callerMobile || null,
+  callerMobile: firstPhone(payload.callerMobile),
   // Privacy bits — the backend adds them to the VoIP payload as of 2026-09-23.
   // Without them a killed-app iOS ring re-resolved a hidden caller to my saved
   // contact name / their number instead of the "@handle". The flag stays

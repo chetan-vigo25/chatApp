@@ -18,6 +18,7 @@
 // Pure JS (no react-native imports) — safe for the headless background handler.
 import { isFileNameCaption } from '../utils/mediaCaption';
 import { senderPrivacyFields, normalizeId as normalizeUserId } from '../utils/messagePushPolicy';
+import { firstPhone } from '../utils/phoneText';
 
 // Media preview labels. MUST stay byte-for-byte identical to the backend's
 // MEDIA_PREVIEW in chat-backend/src/services/messageNotify.service.js so a
@@ -149,7 +150,7 @@ export const buildNotificationModel = (raw = {}) => {
     notification?.title || '';
 
   const senderMobile =
-    data?.senderMobile || data?.mobileNumber || source?.senderMobile || null;
+    firstPhone(data?.senderMobile, data?.mobileNumber, source?.senderMobile);
 
   const avatar =
     data?.sender?.profileImage || data?.sender?.profileImageUrl ||

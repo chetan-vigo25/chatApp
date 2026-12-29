@@ -90,6 +90,7 @@ import { notifyIncomingCall } from './services/callNotifyService';
 import ColdStartCallCover from './components/ColdStartCallCover';
 import CallReliabilityGate from './components/CallReliabilityGate';
 import { isKnownBusinessPeer } from '../utils/businessChat';
+import { phoneText, firstPhone, handleText } from '../utils/phoneText';
 
 // CallContext now lives in its own leaf module (./CallContext) to break the
 // useCall ↔ CallProvider require cycle. Re-exported here for backward compat.
@@ -115,10 +116,10 @@ const buildIncomingPeer = (from = {}, prevPeer = null) => {
   const carry = (prevPeer && prevPeer.id && id && String(prevPeer.id) === String(id))
     ? prevPeer
     : null;
-  const mobile = from?.mobile
-    || from?.mobileNumber
-    || (from?.mobileObj?.number ? `${from.mobileObj.code || ''}${from.mobileObj.number}` : null)
-    || carry?.mobile
+  // Step 33: a username account's `mobile` is { code: null, number: null }
+  // (truthy) — only a real number may become the peer's mobile.
+  const mobile = firstPhone(from?.mobile, from?.mobileNumber, from?.mobileObj)
+    || phoneText(carry?.mobile)
     || null;
   const pushName = from?.pushName || from?.name || carry?.pushName || null;
   const username = from?.userName || from?.publicUsername || from?.username
@@ -2285,7 +2286,7 @@ export const CallProvider = ({ children }) => {
             ? {
                 name: resolveCanonicalName({
                   userId: snap.peer?.id || payload?.from?.id || null,
-                  phone: snap.peer?.mobile || null,
+                  phone: phoneText(snap.peer?.mobile),
                   pushName: enginePushName,
                   username: snap.peer?.userName || null,
                   hideContact: Boolean(snap.peer?.hideContact),
@@ -2505,7 +2506,7 @@ export const CallProvider = ({ children }) => {
           // entry that shows the saved contact) comes from the chat row.
           (async () => {
             let p = snap.peer;
-            if (!snap.isGroup && p?.id && !p.mobile) {
+            if (!snap.isGroup && p?.id && !phoneText(p.mobile)) {
               const known = await ChatDatabase.getPeerIdentity(p.id).catch(() => null);
               if (known?.mobileNumber) p = { ...p, mobile: known.mobileNumber };
             }
@@ -3770,8 +3771,8 @@ export const CallProvider = ({ children }) => {
         id: String(p.id),
         // Picker rows carry the contact's name/number — keep BOTH so the grid
         // can show "saved name, else number" instead of the Member placeholder.
-        name: p.name || p.mobile || p.phone || 'Member',
-        mobile: p.mobile || p.phone || null,
+        name: p.name || firstPhone(p.mobile, p.phone) || handleText(p) || 'Member',
+        mobile: firstPhone(p.mobile, p.phone),
         avatar: p.avatar || null,
       }));
     const room = Math.max(0, (MAX_PARTICIPANTS - 1) - existing.size);
@@ -4329,7 +4330,7 @@ export const CallProvider = ({ children }) => {
           callerDisplayName: snap.isGroup ? (snap.groupName || 'Group call') : (p.name || null),
           callerUserName: p.userName || null,
           callerHideContact: p.hideContact ? 'true' : 'false',
-          callerMobile: p.mobile || null,
+          callerMobile: phoneText(p.mobile),
           callerImage: p.avatar || null,
           callType: snap.media === 'video' ? 'video' : 'audio',
           media: snap.media,
@@ -4353,7 +4354,7 @@ export const CallProvider = ({ children }) => {
         const hasHide = from.hideContact !== undefined && from.hideContact !== null;
         const adds = (handle && handle !== snap.peer.userName)
           || (hasHide && Boolean(from.hideContact) !== Boolean(snap.peer.hideContact))
-          || (from.mobile && !snap.peer.mobile);
+          || (phoneText(from.mobile) && !phoneText(snap.peer.mobile));
         if (adds) {
           const refined = buildIncomingPeer({ ...from, id: callerId }, snap.peer);
           dispatch({
@@ -4585,7 +4586,7 @@ export const CallProvider = ({ children }) => {
           : (peer?.name || null),
         callerUserName: peer?.userName || null,
         callerHideContact: peer?.hideContact ? 'true' : 'false',
-        callerMobile: peer?.mobile || null,
+        callerMobile: phoneText(peer?.mobile),
         callerImage: peer?.avatar || null,
         callType: payload?.media || 'audio',
       });
@@ -5026,7 +5027,7 @@ export const CallProvider = ({ children }) => {
           // actually shown (saved name → number → push name).
           name: from.name || inv.callerName || 'Unknown',
           pushName: from.pushName || inv.callerPushName || from.name || inv.callerName || null,
-          mobile: from.mobile || from.mobileNumber || inv.callerMobile || null,
+          mobile: firstPhone(from.mobile, from.mobileNumber, inv.callerMobile),
           avatar: from.avatar || inv.callerImage || null,
           // This is the app-foreground recovery path, so it rebuilds `from`
           // field by field — and it has to carry the privacy bits too, or a
@@ -5706,7 +5707,7 @@ export const CallProvider = ({ children }) => {
         // display name is ever missing.
         callerUserName: snap.peer?.userName || null,
         callerHideContact: snap.peer?.hideContact ? 'true' : 'false',
-        callerMobile: snap.peer?.mobile || null,
+        callerMobile: phoneText(snap.peer?.mobile),
         callerImage: snap.peer?.avatar || null,
         callType: snap.media === 'video' ? 'video' : 'audio',
         media: snap.media,
@@ -5792,7 +5793,7 @@ export const CallProvider = ({ children }) => {
           : (snap.peer?.name || null),
         callerUserName: snap.peer?.userName || null,
         callerHideContact: snap.peer?.hideContact ? 'true' : 'false',
-        callerMobile: snap.peer?.mobile || null,
+        callerMobile: phoneText(snap.peer?.mobile),
         callerImage: snap.peer?.avatar || null,
         callType: snap.media === 'video' ? 'video' : 'audio',
         media: snap.media,
