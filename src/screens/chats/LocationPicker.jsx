@@ -254,10 +254,14 @@ export default function LocationPicker({ navigation, route }) {
         ) : (
           <Text style={[styles.title, { color: primaryText }]}>Send location</Text>
         )}
+        {/* Place search hidden for now — results were not reliable. The search
+            state/overlay code below stays; restore this button to bring it back.
         <TouchableOpacity onPress={() => (searchOpen ? runSearch() : setSearchOpen(true))} hitSlop={10}
           style={styles.headerBtn} accessibilityRole="button" accessibilityLabel={searchOpen ? 'Run search' : 'Search places'}>
           {searching ? <ActivityIndicator size="small" color={accent} /> : <Ionicons name="search" size={22} color={primaryText} />}
         </TouchableOpacity>
+        */}
+        <View style={styles.headerBtn} />
       </View>
 
       {/* Map + centre pin */}
@@ -348,7 +352,7 @@ export default function LocationPicker({ navigation, route }) {
           <View style={styles.flex}>
             <Text style={[styles.rowTitle, { color: primaryText }]}>Share live location</Text>
             <Text style={[styles.rowSub, { color: subText }]} numberOfLines={2}>
-              {liveOpen ? 'Keep TalksTry open to keep sharing' : 'Updates as you move'}
+              {liveOpen ? 'Keeps sharing while TalksTry is in the background' : 'Updates as you move'}
             </Text>
           </View>
           <Ionicons name={liveOpen ? 'chevron-up' : 'chevron-down'} size={18} color={subText} />

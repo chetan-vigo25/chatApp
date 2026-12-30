@@ -22,7 +22,8 @@ import { AppState, DeviceEventEmitter } from 'react-native';
 import * as Location from 'expo-location';
 import { kv } from './kvStorage';
 import ChatDatabase from './ChatDatabase';
-import { emitSocketEvent, getSocket, isSocketConnected } from '../Redux/Services/Socket/socket';
+import { emitSocketEvent, getSocket, isSocketConnected, ensureSocketForCall } from '../Redux/Services/Socket/socket';
+import { LIVE_LOCATION_TASK, setLiveLocationTaskHandler, isLiveLocationTaskAvailable } from './liveLocationTask';
 import { LIVE_DURATIONS_SEC, readLocation, isLiveNow } from '../utils/locationMessage';
 
 const STORE_KEY = 'live_location_shares_v1';
@@ -144,7 +145,7 @@ const sendUpdate = (s, lat, lng, { force = false, accuracy = null } = {}) => {
     if (liveUntil && liveUntil !== s.liveUntil) { s.liveUntil = liveUntil; persist(); scheduleExpiry(); }
     applyLocationPatch([s.tempId, s.messageId], { lat, lng, lastUpdatedAt: new Date().toISOString() });
   }, { queueIfOffline: false });
-  if (!sent) { s.inFlight = false; s.lastSentAt = 0; } // offline: try again on the next fix
+  if (!sent) { s.inFlight = false; s.lastSentAt = 0; reviveSocketForShare(); } // offline: retry on the next fix
 };
 
 const onFix = (pos) => {
@@ -155,8 +156,66 @@ const onFix = (pos) => {
   for (const s of shares.values()) sendUpdate(s, lat, lng, { accuracy: Number.isFinite(accuracy) ? accuracy : null });
 };
 
+setLiveLocationTaskHandler((pos) => onFix(pos));
+
+// In the background nothing else revives a dropped socket (foreground does it
+// in setupAppStateListener). At most once per 30 s while a share needs it.
+let lastRevive = 0;
+const reviveSocketForShare = () => {
+  const now = Date.now();
+  if (now - lastRevive < 30000) return;
+  lastRevive = now;
+  ensureSocketForCall().catch(() => {});
+};
+
 const stopWatcher = () => {
   if (watcher) { try { watcher.remove(); } catch (_) {} watcher = null; }
+};
+
+// Background updates (plugins/withLiveLocationBackground): Android foreground
+// service with a notification, iOS background mode + blue pill — both on the
+// while-in-use permission, started while the app is in the foreground.
+const BG_OPTIONS = {
+  accuracy: Location.Accuracy.High,
+  timeInterval: MIN_GAP_MS,
+  distanceInterval: 0,
+  deferredUpdatesInterval: 0,
+  pausesUpdatesAutomatically: false,
+  showsBackgroundLocationIndicator: true,
+  activityType: Location.ActivityType ? Location.ActivityType.Other : undefined,
+  foregroundService: {
+    notificationTitle: 'Sharing live location',
+    notificationBody: 'Tap to open TalksTry',
+    notificationColor: '#03574f',
+    killServiceOnDestroy: false,
+  },
+};
+
+let bgMode = false; // diagnostics: the running source is the background task
+const startBackgroundUpdates = async () => {
+  if (!isLiveLocationTaskAvailable()) return null;
+  try {
+    await Location.startLocationUpdatesAsync(LIVE_LOCATION_TASK, BG_OPTIONS);
+    bgMode = true;
+    return {
+      remove: () => {
+        bgMode = false;
+        Location.hasStartedLocationUpdatesAsync(LIVE_LOCATION_TASK)
+          .then((on) => (on ? Location.stopLocationUpdatesAsync(LIVE_LOCATION_TASK) : null))
+          .catch(() => {});
+      },
+    };
+  } catch (_) {
+    return null; // no background mode / service in this binary → foreground watcher
+  }
+};
+
+/** A task left running by an earlier run with nothing to share: stop it. */
+const stopOrphanBackgroundUpdates = () => {
+  if (!isLiveLocationTaskAvailable() || shares.size || watcher) return;
+  Location.hasStartedLocationUpdatesAsync(LIVE_LOCATION_TASK)
+    .then((on) => (on && !shares.size && !watcher ? Location.stopLocationUpdatesAsync(LIVE_LOCATION_TASK) : null))
+    .catch(() => {});
 };
 
 const startWatcher = async () => {
@@ -167,10 +226,15 @@ const startWatcher = async () => {
     const perm = await Location.getForegroundPermissionsAsync();
     if (perm?.status !== 'granted' || !shares.size) return;
     watcherStarts += 1;
-    watcher = await Location.watchPositionAsync(
-      { accuracy: Location.Accuracy.High, distanceInterval: 0, timeInterval: MIN_GAP_MS },
-      onFix,
-    );
+    // Background task first (keeps going when the app is minimised); the plain
+    // foreground watcher only when that is unavailable.
+    watcher = await startBackgroundUpdates();
+    if (!watcher) {
+      watcher = await Location.watchPositionAsync(
+        { accuracy: Location.Accuracy.High, distanceInterval: 0, timeInterval: MIN_GAP_MS },
+        onFix,
+      );
+    }
     if (!shares.size) stopWatcher();
   } catch (_) {
     watcher = null;
@@ -216,6 +280,7 @@ export const initLiveLocation = async (userId) => {
   });
   persist();
   syncWatcher();
+  stopOrphanBackgroundUpdates();
 };
 
 /** Logout / account switch: forget everything in memory (the kv copy is per-account). */
@@ -375,7 +440,7 @@ export const catchUpAllLiveLocations = async () => {
 if (typeof __DEV__ !== 'undefined' && __DEV__) {
   globalThis.__liveLoc = () => ({
     shares: [...shares.values()].map((s) => ({ t: s.tempId.slice(-6), m: String(s.messageId || '').slice(-6), until: s.liveUntil })),
-    watching: Boolean(watcher), watcherStarts, initCalls, owner: ownerId ? ownerId.slice(-6) : null,
+    watching: Boolean(watcher), bg: bgMode, watcherStarts, initCalls, owner: ownerId ? ownerId.slice(-6) : null,
   });
 }
 

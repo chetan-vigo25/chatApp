@@ -18,6 +18,8 @@ import App from './App';
 import store from './src/Redux/Store';
 import { registerBackgroundHandler } from './src/firebase/fcmService';
 import { registerNotifeeBackground } from './src/firebase/callNotifee';
+// Background live-location task: defined before the app mounts (TaskManager rule).
+import './src/services/liveLocationTask';
  
 // Global JS error hook: log every uncaught error (fatal or not) with its stack,
 // then CHAIN to the previous handler — React Native's own handler is what shows

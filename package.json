@@ -9,7 +9,7 @@
     "web": "expo start --web",
     "postinstall": "node plugins/withCallKeepAndroidInteropFix.js && node plugins/withShareIntentAndroidFix.js && node plugins/withWebrtcCallKitAudioFix.js && node plugins/withWebrtcTextureView.js && node plugins/withFileSystemIosResumeDataFix.js"
   },
-"dependencies": {
+  "dependencies": {
     "@config-plugins/react-native-webrtc": "^13.0.0",
     "@gorhom/bottom-sheet": "5.2.14",
     "@likashefqet/react-native-image-zoom": "^4.3.0",
@@ -49,9 +49,9 @@
     "expo-location": "~19.0.8",
     "expo-media-library": "~18.2.1",
     "expo-media-store": "file:./modules/expo-media-store",
-    "expo-screen-broadcast": "file:./modules/expo-screen-broadcast",
     "expo-mlkit-translate": "file:./modules/expo-mlkit-translate",
     "expo-notifications": "~0.32.17",
+    "expo-screen-broadcast": "file:./modules/expo-screen-broadcast",
     "expo-screen-capture": "~8.0.10",
     "expo-secure-store": "~15.0.8",
     "expo-share-intent": "^5.1.1",
@@ -59,6 +59,7 @@
     "expo-sms": "~14.0.8",
     "expo-sqlite": "~16.0.10",
     "expo-status-bar": "~3.0.9",
+    "expo-task-manager": "~14.0.9",
     "expo-updates": "~29.0.20",
     "expo-video": "~3.0.16",
     "expo-video-thumbnails": "~10.0.8",

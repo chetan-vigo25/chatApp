@@ -173,6 +173,7 @@
       "./plugins/withWebrtcMediaProjection",
       "./plugins/withScreenShareExtension",
       "./plugins/withWebrtcTextureView",
+      "./plugins/withLiveLocationBackground",
       [
         "@config-plugins/react-native-webrtc",
         {
