@@ -8,6 +8,7 @@ import { createEarlyReceiptBuffer, statusAtAck, watermarkTickDecision } from '..
 import { shouldApplyEdit } from '../utils/messageEditPolicy';
 import { normaliseUnavailableReason, pickMediaAvailability } from '../utils/mediaRef';
 import { removeChatAutoDownloadRule } from './chatAutoDownloadRules';
+import { mergeLocationField } from '../utils/locationMessage';
 
 // T-A-01: delivered/seen receipts that arrive before the temp->server id swap
 // match no row. Remembered here (60 s, bounded) by every id they name and
@@ -1007,6 +1008,8 @@ const rowToMsg = (row) => {
     payload: pp,
     // Restore mediaMeta from payload (not stored as a column)
     mediaMeta: pp?.mediaMeta || pp?.contact || null,
+    // Step 35: server location object (payload-only).
+    location: (pp?.location && typeof pp.location === 'object') ? pp.location : null,
     // Restore forwarded flag from payload (not a column)
     isForwarded: Boolean(pp?.isForwarded || pp?._isForwarded || pp?.forwarded || pp?.forwardedMessage),
     forwardedFrom: pp?.forwardedFrom || pp?._forwardedFrom || pp?.originalMessageId || null,
@@ -1699,6 +1702,12 @@ const _runInsert = async (db, msg, _retried = false) => {
   let existingMentionsInPayload = null;
   let existingCallInPayload = null;
   let existingTemplateInPayload = null;
+  // Step 35: server `location` object (kind/name/live fields). Payload-only;
+  // carried forward and merged (a stop is sticky) — see utils/locationMessage.
+  let existingLocationInPayload = null;
+  const incomingLocation = (msg.location && typeof msg.location === 'object')
+    ? msg.location
+    : (msg.payload?.location && typeof msg.payload.location === 'object' ? msg.payload.location : null);
   // A delivered scheduled message keeps its "Scheduled <time>" label
   // (payload.wasScheduled + scheduleTimeLabel, written by clearScheduleData).
   // The server copy carries neither, so a sync re-upsert used to drop it.
@@ -1723,7 +1732,8 @@ const _runInsert = async (db, msg, _retried = false) => {
   const isCallRow = (msg.type || msg.messageType) === 'call';
   const incomingCall = isCallRow ? pickCallFields(msg.payload, msg.callDetails) : null;
   if (!msg.replyToMessageId || !msg.statusRef || !msg.statusPreview || !msg.viewOnce || !incomingMentions
-    || (isCallRow && !incomingCall) || !incomingTemplate) {
+    || (isCallRow && !incomingCall) || !incomingTemplate
+    || (msg.type || msg.messageType) === 'location') {
     try {
       const ex = await db.getFirstAsync(`SELECT payload FROM messages WHERE id = $id LIMIT 1`, { $id: id });
       if (ex?.payload) {
@@ -1734,6 +1744,7 @@ const _runInsert = async (db, msg, _retried = false) => {
         if (Array.isArray(ep?.mentions) && ep.mentions.length) existingMentionsInPayload = ep.mentions;
         if (isCallRow) existingCallInPayload = pickCallFields(ep, null);
         if (ep?.templateParts && typeof ep.templateParts === 'object') existingTemplateInPayload = ep.templateParts;
+        if (ep?.location && typeof ep.location === 'object') existingLocationInPayload = ep.location;
         if (ep?.downloadGate === true) existingDownloadGate = true;
         if (ep?.wasScheduled) existingSchedInPayload = { wasScheduled: true, ...(ep.scheduleTimeLabel ? { scheduleTimeLabel: ep.scheduleTimeLabel } : {}) };
       }
@@ -1834,6 +1845,11 @@ const _runInsert = async (db, msg, _retried = false) => {
       : (existingViewOnceInPayload?.viewOnce
           ? { viewOnce: existingViewOnceInPayload.viewOnce }
           : {})),
+    // Step 35: location — merged so a tick upsert can't strip it and a stale
+    // copy can't revive a stopped live share.
+    ...((incomingLocation || existingLocationInPayload)
+      ? { location: mergeLocationField(existingLocationInPayload, incomingLocation) }
+      : {}),
     // Business template layout — incoming wins, else carry forward.
     ...((incomingTemplate || existingTemplateInPayload)
       ? { templateParts: incomingTemplate || existingTemplateInPayload }
@@ -3222,6 +3238,71 @@ const patchCallDetails = async (ids, callDetails) => {
     patched = true;
   }
   return patched;
+};
+
+// Step 37/38: a live share moved or stopped. Merge `patch` into the stored
+// payload.location of a location row found by any of its ids (a stop stays
+// sticky through mergeLocationField). Returns the patched rows { id, chatId, location }.
+const patchMessageLocation = async (ids, patch) => {
+  const keys = (ids || []).filter(Boolean).map(String);
+  if (!keys.length || !patch || typeof patch !== 'object') return [];
+  return runExclusive(async () => {
+    const db = await getDB();
+    const ph = keys.map((_, i) => `$k${i}`).join(',');
+    const params = Object.fromEntries(keys.map((k, i) => [`$k${i}`, k]));
+    const rows = await db.getAllAsync(
+      `SELECT id, chat_id, payload FROM messages WHERE type = 'location' AND (id IN (${ph}) OR server_message_id IN (${ph}) OR temp_id IN (${ph}) OR client_message_id IN (${ph}))`,
+      params,
+    );
+    const out = [];
+    for (const r of rows) {
+      let p = {};
+      try { p = r.payload ? JSON.parse(r.payload) : {}; } catch { p = {}; }
+      const base = p.location && typeof p.location === 'object' ? p.location : {};
+      const location = mergeLocationField(base, { ...base, ...patch });
+      await db.runAsync(`UPDATE messages SET payload = $p WHERE id = $id`, {
+        $p: JSON.stringify({ ...p, location }), $id: r.id,
+      });
+      out.push({ id: r.id, chatId: r.chat_id, location });
+    }
+    return out;
+  });
+};
+
+// Step 38: a chat's recent location rows (newest first), shaped for
+// utils/locationMessage.readLocation — the live map and the catch-up check.
+const getLocationRows = async (chatId, limit = 40) => {
+  if (!chatId) return [];
+  const db = await getDB();
+  const rows = await db.getAllAsync(
+    `SELECT id, server_message_id, temp_id, client_message_id, sender_id, sender_name, text, media_url, timestamp, payload
+       FROM messages WHERE chat_id = $c AND type = 'location' AND COALESCE(is_deleted, 0) = 0
+      ORDER BY timestamp DESC LIMIT $l`,
+    { $c: String(chatId), $l: Number(limit) || 40 },
+  );
+  return rows.map((r) => {
+    let p = {};
+    try { p = r.payload ? JSON.parse(r.payload) : {}; } catch { p = {}; }
+    return {
+      id: r.id, serverMessageId: r.server_message_id || null, tempId: r.temp_id || null,
+      clientMessageId: r.client_message_id || null, senderId: r.sender_id || null,
+      senderName: r.sender_name || null, text: r.text || '', mediaUrl: r.media_url || '',
+      timestamp: r.timestamp, location: p.location || null, mediaMeta: p.mediaMeta || null,
+    };
+  });
+};
+
+// Chats whose newest location rows hold a share that still looks live locally.
+const getChatsWithLiveLocation = async (sinceMs) => {
+  const db = await getDB();
+  const rows = await db.getAllAsync(
+    `SELECT DISTINCT chat_id FROM messages
+      WHERE type = 'location' AND COALESCE(is_deleted, 0) = 0 AND timestamp >= $t
+        AND payload LIKE '%"kind":"live"%' AND payload NOT LIKE '%"stoppedAt":"%'
+      LIMIT 20`,
+    { $t: Number(sinceMs) || 0 },
+  );
+  return rows.map((r) => r.chat_id).filter(Boolean);
 };
 
 // Persist the server's verdict on a media file (download/blob errorCode or a
@@ -4969,7 +5050,7 @@ export default {
   getFrequentChatIds,
   applyMediaAttached,
   getDB, upsertMessage, upsertMessages, acknowledgeMessage, updateMessageStatus, clearScheduleData, getPendingScheduledRows,
-  loadMessages, loadMessagesWithReplies, getMessage, messageExists, findTempRowByContent, findPendingRowByMediaId, getLatestMessage, getLatestSenderName, patchCallDetails, getLatestSeq, getRecentSeqHole, getOldestSeq, isHistoryFullyLoaded, setHistoryFullyLoaded, getAllChatIds, getChatActivityMap, getOldestMessageTimestamp, getMessageCount, searchMessages, searchAllMessages, getClearedAt, getClearedAtSync,
+  loadMessages, loadMessagesWithReplies, getMessage, messageExists, findTempRowByContent, findPendingRowByMediaId, getLatestMessage, getLatestSenderName, patchCallDetails, patchMessageLocation, getLocationRows, getChatsWithLiveLocation, getLatestSeq, getRecentSeqHole, getOldestSeq, isHistoryFullyLoaded, setHistoryFullyLoaded, getAllChatIds, getChatActivityMap, getOldestMessageTimestamp, getMessageCount, searchMessages, searchAllMessages, getClearedAt, getClearedAtSync,
   markMessageDeleted, deleteMessageForMe, restoreDeletedMessage, clearChat, deduplicateChat,
   registerDeletedForMe, isDeletedForMe, ensureDeletedForMeLoaded,
   updateReactions, updateMessageEdit, updateMessageViewOnce, updateMessageMediaUrl, setMessageLocalUri, updateGroupMessageTracking, applyGroupReceipt, bulkUpdateStatus,

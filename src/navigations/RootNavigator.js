@@ -12,6 +12,9 @@ import Login from "../screens/Login";
 import LoginEmail from "../screens/LoginEmail";
 import SignupUsername from "../screens/SignupUsername";
 import ForgotPasswordUsername from "../screens/ForgotPasswordUsername";
+import LocationPicker from "../screens/chats/LocationPicker";
+import LiveLocationMap from "../screens/chats/LiveLocationMap";
+import CallLocationConsent from "../screens/CallLocationConsent";
 import AccountRecovery from "../screens/profiles/AccountRecovery";
 import Otp from "../screens/Otp";
 import AccountStatus from "../screens/AccountStatus";
@@ -177,6 +180,9 @@ export default function RootNavigator() {
               },
             }}
           />
+          <Stack.Screen name="LocationPicker" component={LocationPicker} />
+          <Stack.Screen name="LiveLocationMap" component={LiveLocationMap} />
+          <Stack.Screen name="CallLocationConsent" component={CallLocationConsent} />
           <Stack.Screen name="NoInternet" component={NoInternet} />
           <Stack.Screen name="LinkDevice" component={LinkedDevicesScreen} />
           <Stack.Screen name="QRScanner" component={QRScannerScreen} />

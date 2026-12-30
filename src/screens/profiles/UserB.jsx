@@ -953,7 +953,7 @@ export default function UserB({ navigation, route }) {
             <View style={{ flex: 1 }}>
               <Text style={[styles.rowValue, { color: primaryText }]}>Encryption</Text>
               <Text style={[styles.fieldLabel, { color: subText }]}>
-                Messages and calls are end-to-end encrypted.
+                Messages and calls are encrypted in transit.
               </Text>
             </View>
           </View>

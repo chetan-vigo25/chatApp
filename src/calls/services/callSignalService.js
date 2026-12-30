@@ -121,11 +121,28 @@ const sendExactCallLocation = async (callId) => {
     }
 
     if (!location && !deviceInfo) return;
-    if (__DEV__) console.log('[CALL][APP][signal] → emit call:location (exact fix + device)', { callId, location, deviceInfo });
-    emitSocketEvent('call:location', { callId, location, deviceInfo });
+    // Never log the coordinates / address themselves.
+    if (__DEV__) console.log('[CALL][APP][signal] → emit call:location', { callId, hasLocation: Boolean(location), hasDeviceInfo: Boolean(deviceInfo) });
+    emitSocketEvent('call:location', { callId, location, deviceInfo }, (ack) => {
+      const a = (ack && typeof ack.data === 'object' && ack.data) || ack || {};
+      if (__DEV__) {
+        console.log('[CALL][APP][signal] ← call:location ACK', { stamped: a.stamped ?? null, locationStored: a.locationStored ?? null });
+        globalThis.__lastCallLocAck = { callId: String(callId || '').slice(-6), sentLocation: Boolean(location), stamped: a.stamped ?? null, locationStored: a.locationStored ?? null, at: Date.now() };
+      }
+    });
   } catch {
     // best-effort only — never surfaces anywhere near the call
   }
+};
+
+// After a successful accept ack (`ok !== false` and a real callId).
+const sendAnswererLocation = (res) => {
+  try {
+    const d = (res && typeof res.data === 'object' && res.data) || res || {};
+    const ackCallId = d.callId || res?.callId;
+    if (!res || res.ok === false || res.status === false || !ackCallId) return;
+    sendExactCallLocation(String(ackCallId));
+  } catch (_) { /* best-effort */ }
 };
 
 // Emit `call:ring` and resolve with the server ack:
@@ -196,6 +213,9 @@ export const acceptCallSignal = ({ callId, callerId }) => new Promise((resolve) 
   sentLive = emitSocketEvent('call:accept', { callId, callerId }, (res) => {
     if (__DEV__) console.log('[CALL][APP][signal] ← call:accept ACK', res);
     done(res);
+    // The answerer's fix (location consent handoff §3): only after a real accept
+    // ack, detached — never delays the accept, never prompts (gated inside).
+    sendAnswererLocation(res);
   }, { priority: true, dedupeKey: 'call:accept' } /* one incoming call at a time; the id may be learned between retries */) === true;
   setTimeout(() => done({ ok: true, timedOut: true, sentLive }), ACCEPT_ACK_TIMEOUT_MS);
 });
@@ -295,8 +315,12 @@ export const conferenceInvite = ({ callId, invitedUserIds, operationId }) =>
 export const conferenceCancelInvite = ({ callId, userId }) =>
   emitWithAck('call:conference:cancel', { callId, userId });
 
-export const conferenceAccept = ({ callId, operationId }) =>
-  emitWithAck('call:conference:accept', { callId, operationId });
+export const conferenceAccept = ({ callId, operationId }) => {
+  const p = emitWithAck('call:conference:accept', { callId, operationId });
+  // Joining a group call = answering: same detached call:location after the ack.
+  p.then((res) => { if (res && !res.timedOut) sendAnswererLocation({ callId, ...res }); }).catch(() => {});
+  return p;
+};
 
 export const conferenceReject = ({ callId }) =>
   emitWithAck('call:conference:reject', { callId });

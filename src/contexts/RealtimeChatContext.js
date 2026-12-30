@@ -22,6 +22,9 @@ import { isFileNameCaption } from '../utils/mediaCaption';
 // import { clearMessageNotification } from '../firebase/messageNotification';
 import OutboxWorker from '../services/OutboxWorker';
 import { useLocationTracking } from '../hooks/useLocationTracking';
+import { locationPreviewText } from '../utils/locationMessage';
+import { initCallLocationConsent } from '../utils/callLocationConsent';
+import { initLiveLocation, onLiveShareAcked, onRemoteLiveUpdate, catchUpAllLiveLocations } from '../services/liveLocationShare';
 import { useAppUsageTracking } from '../hooks/useAppUsageTracking';
 import mediaDownloadManager from '../services/MediaDownloadManager';
 import { autoDownloadMessage } from '../services/autoDownloadRunner';
@@ -366,7 +369,7 @@ const getMessageTypeDisplayText = (messageType, text, metadata = {}) => {
   // A document IS named by its file name — that is the row's content, not a
   // caption, so mediaMeta wins and the legacy text is the last resort.
   if (type === 'file') return metadata?.fileName || metadata?.name || raw || 'File';
-  if (type === 'location') return 'Location';
+  if (type === 'location') return (/^live location$/i.test(raw) || metadata?.kind === 'live' || metadata?.location?.kind === 'live') ? 'Live location' : 'Location';
   if (type === 'contact') return 'Contact';
   if (type === 'sticker') return 'Sticker';
   if (type === 'gif') return 'GIF';
@@ -3248,6 +3251,12 @@ export function RealtimeChatProvider({ children }) {
   const deliveredEmittedRef = useRef(new Set());
   const currentUserIdRef = useRef(state.currentUserId);
   currentUserIdRef.current = state.currentUserId || getCurrentUserId() || null;
+  // Step 37: this account's running live-location shares (resume after a
+  // restart; a different / no user drops the old ones). Same user → no-op.
+  const liveShareOwner = currentUserIdRef.current;
+  useEffect(() => { initLiveLocation(liveShareOwner).catch(() => {}); }, [liveShareOwner]);
+  // Step 39: this account's call-location consent (cached gate for the call path).
+  useEffect(() => { initCallLocationConsent(liveShareOwner).catch(() => {}); }, [liveShareOwner]);
   // `stateRef` is declared with the external store near the top of the provider
   // (it backs both this file's socket handlers and useRealtimeChatStateRef).
   // Bridge: hydrateChats is declared AFTER attachSocketListeners (which needs
@@ -3594,7 +3603,7 @@ export function RealtimeChatProvider({ children }) {
         else if (grpMessageType === 'video') previewText = 'Video';
         else if (grpMessageType === 'audio') previewText = 'Audio';
         else if (grpMessageType === 'file') previewText = 'Document';
-        else if (grpMessageType === 'location') previewText = 'Location';
+        else if (grpMessageType === 'location') previewText = locationPreviewText(source?.data && !source?.location ? source.data : source);
         else if (grpMessageType === 'contact') previewText = 'Contact';
         else if (grpMessageType === 'album') previewText = grpText || 'Album';
 
@@ -3784,6 +3793,8 @@ export function RealtimeChatProvider({ children }) {
           isViewOnce: Boolean(source?.isViewOnce),
           viewOnce: (source?.viewOnce && typeof source.viewOnce === 'object') ? source.viewOnce : null,
           mediaMeta: source?.mediaMeta || null,
+          // Step 35: server `location` (kind/name/live fields) — payload JSON.
+          location: (source?.location && typeof source.location === 'object') ? source.location : null,
           // Business-API template layout — persisted into the payload JSON.
           templateParts: (source?.templateParts && typeof source.templateParts === 'object') ? source.templateParts : null,
           // Album fields — survive the SQLite round-trip via payload JSON
@@ -4464,6 +4475,8 @@ export function RealtimeChatProvider({ children }) {
           }
           ChatDatabase.updateMessageStatus(earlyMsgId || earlyClientId, 'sent').catch(() => {});
           ChatDatabase.outboxRemove(earlyClientId).catch(() => {});
+          // Step 37: the server id a running live share sends its updates with.
+          if (earlyMsgId && earlyMsgId !== earlyClientId) onLiveShareAcked(earlyClientId, earlyMsgId, source);
         }
       }
 
@@ -4517,7 +4530,7 @@ export function RealtimeChatProvider({ children }) {
         else if (messageType === 'video') previewText = 'Video';
         else if (messageType === 'audio') previewText = 'Audio';
         else if (messageType === 'file') previewText = 'Document';
-        else if (messageType === 'location') previewText = 'Location';
+        else if (messageType === 'location') previewText = locationPreviewText(source?.data && !source?.location ? source.data : source);
         else if (messageType === 'contact') previewText = 'Contact';
         else if (messageType === 'album') previewText = text || 'Album';
         dispatch({
@@ -5007,6 +5020,7 @@ export function RealtimeChatProvider({ children }) {
       lastFgCatchupAt = now;
       onConnectCatchup();
       onConnectScheduledSync(); // throttled inside; picks up a cancel done on another device
+      onConnectLiveCatchup(); // Step 38: live shares that moved/stopped while backgrounded
     });
     // Network-regain catchup: if internet drops and returns while the app
     // stays FOREGROUNDED, socket.io usually reconnects (→ 'connect' fires),
@@ -5051,6 +5065,15 @@ export function RealtimeChatProvider({ children }) {
     };
     socket.on('connect', onConnectScheduledSync);
     if (socket.connected) onConnectScheduledSync();
+    // Step 38: live-location moves/stops, app-wide (open chat or not), and a
+    // one-shot catch-up of shares that still look live after a reconnect.
+    const onLiveLocationUpdated = (payload) => { try { onRemoteLiveUpdate(payload); } catch (_) {} };
+    socket.on('location:live:updated', onLiveLocationUpdated);
+    const onConnectLiveCatchup = () => {
+      waitForSocketAuth().then((ok) => { if (ok) catchUpAllLiveLocations().catch(() => {}); }).catch(() => {});
+    };
+    socket.on('connect', onConnectLiveCatchup);
+    if (socket.connected) onConnectLiveCatchup();
     socket.on('message:delivered', onMessageDelivered);
     socket.on('message:delivered:response', onMessageDeliveredResponse);
     socket.on('message:seen', onMessageSeen);
@@ -5301,7 +5324,7 @@ export function RealtimeChatProvider({ children }) {
       else if (messageType === 'video') previewText = 'Video';
       else if (messageType === 'audio') previewText = 'Audio';
       else if (messageType === 'file') previewText = 'Document';
-      else if (messageType === 'location') previewText = 'Location';
+      else if (messageType === 'location') previewText = locationPreviewText(data);
       else if (messageType === 'contact') previewText = 'Contact';
       else if (messageType === 'album') previewText = text || 'Album';
 
@@ -5418,6 +5441,8 @@ export function RealtimeChatProvider({ children }) {
           isViewOnce: Boolean(data?.isViewOnce),
           viewOnce: (data?.viewOnce && typeof data.viewOnce === 'object') ? data.viewOnce : null,
           mediaMeta: data?.mediaMeta || null,
+          // Step 35: server `location` (kind/name/live fields) — payload JSON.
+          location: (data?.location && typeof data.location === 'object') ? data.location : null,
           templateParts: (data?.templateParts && typeof data.templateParts === 'object') ? data.templateParts : null,
           // Album fields — survive the SQLite round-trip via payload JSON
           mediaGroupId: data?.mediaGroupId || null,
@@ -6329,6 +6354,8 @@ export function RealtimeChatProvider({ children }) {
       () => { try { netCatchupSub(); } catch (_) { /* */ } },
       () => socket.off('connect', onConnectMuteSync),
       () => socket.off('connect', onConnectScheduledSync),
+      () => socket.off('location:live:updated', onLiveLocationUpdated),
+      () => socket.off('connect', onConnectLiveCatchup),
       () => socket.off('message:delivered', onMessageDelivered),
       () => socket.off('message:seen', onMessageSeen),
       () => socket.off('message:read', onMessageRead),

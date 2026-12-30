@@ -100,7 +100,6 @@ export default function ChatPrivacy({ navigation }) {
         </Text>
         <Text style={[styles.heroBody, { color: subText }]}>
           Manage who can access deleted messages and other sensitive areas.
-          All credentials are encrypted server-side.
         </Text>
       </View>
     </Animated.View>

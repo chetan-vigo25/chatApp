@@ -68,6 +68,7 @@ import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { ChatListTick } from '../../components/MessageTicks';
 import AppImage from '../../components/AppImage';
 import { isChatLocked } from '../../services/chatLockStore';
+import { takeCallLocationConsentPrompt, subscribeCallLocationConsent } from '../../utils/callLocationConsent';
 import {
   loadChatVaultIndex, hasAnySavedChatPassword, canUseChatLockBiometrics, isChatVaultOpen, openChatVault,
 } from '../../services/chatLockVault';
@@ -526,6 +527,22 @@ export default function ChatList({ navigation }) {
   // the root tab — closed the app while chats were still selected. Only
   // swallowed WHILE something is selected; with an empty selection back keeps
   // its default meaning (leave the app).
+  // Step 39: "Save your location on calls?" once per launch while the account's
+  // answer is not_asked (it may land after this screen is already showing).
+  useFocusEffect(useCallback(() => {
+    let t = null;
+    const tryAsk = () => {
+      if (t) return;
+      t = setTimeout(() => {
+        t = null;
+        if (takeCallLocationConsentPrompt()) navigation.navigate('CallLocationConsent');
+      }, 900);
+    };
+    tryAsk();
+    const unsub = subscribeCallLocationConsent(tryAsk);
+    return () => { unsub(); if (t) clearTimeout(t); };
+  }, [navigation]));
+
   useFocusEffect(useCallback(() => {
     const onBack = () => {
       if (selectionMode || selectedChatIds.length > 0) {

@@ -95,6 +95,9 @@ import { isInWhatsappMediaFolder, whatsappMediaFileExists } from '../../utils/wh
 import { AppState as RNAppState } from 'react-native';
 import { statusServices } from '../../Redux/Services/Status/Status.Services';
 import LocationBubble from '../../components/LocationBubble';
+import { readLocation } from '../../utils/locationMessage';
+import { newLocationRequestId, onLocationPicked } from '../../utils/locationPickBridge';
+import { stopLiveShare } from '../../services/liveLocationShare';
 import AlbumMessage from '../../components/AlbumMessage';
 import UploadRing from '../../components/UploadRing';
 import Svg, { Circle as SvgCircle, Path as SvgPath } from 'react-native-svg';
@@ -5427,72 +5430,38 @@ export default function ChatScreen({ navigation, route }) {
     }
   }, [sendMedia]);
 
+  // Step 36: the Location tile opens the "Send location" screen (map, search,
+  // current location). The pick comes back through locationPickBridge with the
+  // requestId this chat made, and is sent here with sendLocationMessage.
+  const locationPickUnsubRef = useRef(null);
+  useEffect(() => () => { locationPickUnsubRef.current?.(); }, []);
   const handleShareLocation = useCallback(async () => {
-    try {
-      if (!isConnected) {
-        Alert.alert('Offline', 'Connect to internet to share live location.');
-        return;
-      }
-
-      // Re-asks the OS even when location was denied on the startup screen.
-      const locationOk = await ensurePermission(PERMISSION_IDS.LOCATION, {
-        purpose: 'Allow location access to share where you are in this chat.',
-      });
-      if (!locationOk) return;
-
-      const servicesEnabled = await Location.hasServicesEnabledAsync();
-      if (!servicesEnabled) {
-        Alert.alert('Location is off', 'Please turn on your device location (GPS) and try again.');
-        return;
-      }
-
-      setFetchingLocation(true);
-
-      // Fresh fix first; GPS can take a while on a cold start (indoors,
-      // airplane-mode toggle), so fall back to the last known position rather
-      // than failing outright.
-      let position = null;
-      try {
-        position = await Promise.race([
-          Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced, mayShowUserSettingsDialog: true }),
-          new Promise((_, reject) => setTimeout(() => reject(new Error('location timeout')), 20000)),
-        ]);
-      } catch (_err) {
-        position = await Location.getLastKnownPositionAsync({ maxAge: 5 * 60 * 1000 });
-      }
-
-      const latitude = Number(position?.coords?.latitude);
-      const longitude = Number(position?.coords?.longitude);
-      if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) {
-        Alert.alert(
-          'Location unavailable',
-          'Could not get your current location. Move to an open area or check that GPS is on, then try again.'
-        );
-        return;
-      }
-
-      let address = '';
-      try {
-        const geo = await Location.reverseGeocodeAsync({ latitude, longitude });
-        const first = geo?.[0];
-        if (first) {
-          address = [first.name, first.street, first.city, first.region, first.country]
-            .filter(Boolean)
-            .join(', ');
-        }
-      } catch (_err) {
-        // Address is optional; ignore reverse geocode failures.
-      }
-
-      const mapPreviewUrl = `https://maps.google.com/?q=${latitude},${longitude}`;
-      await sendLocationMessage({ latitude, longitude, address, mapPreviewUrl });
-    } catch (error) {
-      console.error('share location error', error);
-      Alert.alert('Error', 'Unable to fetch current location.');
-    } finally {
-      setFetchingLocation(false);
+    if (!isConnected) {
+      Alert.alert('Offline', 'Connect to the internet to share a location.');
+      return;
     }
-  }, [isConnected, sendLocationMessage]);
+    locationPickUnsubRef.current?.();
+    const requestId = newLocationRequestId();
+    locationPickUnsubRef.current = onLocationPicked(requestId, async (pick) => {
+      locationPickUnsubRef.current?.();
+      locationPickUnsubRef.current = null;
+      try {
+        await sendLocationMessage({
+          latitude: pick.latitude,
+          longitude: pick.longitude,
+          address: pick.address || '',
+          name: pick.name || '',
+          kind: ['place', 'live'].includes(pick.kind) ? pick.kind : 'current',
+          durationSec: pick.durationSec,
+          mapPreviewUrl: `https://maps.google.com/?q=${pick.latitude},${pick.longitude}`,
+        });
+      } catch (error) {
+        console.error('share location error', error?.message);
+        Alert.alert('Error', 'Unable to send this location.');
+      }
+    });
+    navigation.navigate('LocationPicker', { requestId });
+  }, [isConnected, sendLocationMessage, navigation]);
 
   const handleShareDeviceContact = useCallback(async () => {
     // The contact picker backgrounds the app; suspend the app lock for the round trip.
@@ -6055,7 +6024,7 @@ export default function ChatScreen({ navigation, route }) {
         maxWidth: '85%',
       }}>
         <Text maxFontSizeMultiplier={1.2} style={{ color: theme.colors.systemText, fontSize: 12.5, lineHeight: 18, fontFamily: 'Roboto-Regular', textAlign: 'center' }}>
-          Messages and calls are end-to-end encrypted. Only people in this chat can read, listen to, or share them.
+          Messages and calls are encrypted in transit between your phone and TalksTry.
         </Text>
       </View>
     </View>
@@ -7508,31 +7477,70 @@ export default function ChatScreen({ navigation, route }) {
     );
   };
 
-  const renderLocationMessage = (msg, isMyMessage) => {
-    // Extract location data from ALL possible sources — bulletproof chain
-    const meta = msg?.mediaMeta || msg?.payload?.mediaMeta || {};
-    let latitude = Number(meta?.latitude || msg?.payload?.latitude || 0);
-    let longitude = Number(meta?.longitude || msg?.payload?.longitude || 0);
+  // Step 37: "Stop sharing" on my own live bubble (this phone or another of mine).
+  const confirmStopLive = (msg) => {
+    const ids = [msg?.serverMessageId, msg?.messageId, msg?._id, msg?.id, msg?.tempId, msg?.clientMessageId];
+    Alert.alert('Stop sharing live location?', 'People in this chat will no longer see where you are.', [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: 'Stop sharing',
+        style: 'destructive',
+        onPress: () => {
+          stopLiveShare(ids).then((r) => {
+            if (r && !r.ok && r.code && r.code !== 'LIVE_LOCATION_ENDED') {
+              console.warn('[live-location] stop refused', r.code);
+            }
+          }).catch(() => {});
+        },
+      },
+    ]);
+  };
 
-    // Last resort: parse coordinates from mediaUrl (e.g. "https://maps.google.com/?q=27.17,76.84")
-    if (latitude === 0 && longitude === 0) {
-      const url = msg?.mediaUrl || msg?.previewUrl || meta?.mapPreviewUrl || msg?.payload?.mediaUrl || '';
-      const match = url.match(/[?&]q=([-\d.]+),([-\d.]+)/);
-      if (match) {
-        latitude = Number(match[1]) || 0;
-        longitude = Number(match[2]) || 0;
+  // Step 38: a live share (running or ended) opens the in-app live map of
+  // this chat — every live share in it, names resolved here (contact rules).
+  const openLiveMap = (msg) => {
+    const isGroupChat = chatData?.chatType === 'group' || chatData?.isGroup;
+    const names = {};
+    if (isGroupChat) {
+      Object.entries(groupMembersMap || {}).slice(0, 400).forEach(([uid, m]) => {
+        names[uid] = resolveContactName(uid, m?.fullName || 'Member', m?.mobileNumber,
+          { username: m?.userName || null, hideContact: Boolean(m?.hideContact) });
+      });
+    } else {
+      const peer = chatData?.peerUser;
+      const peerId = peer?._id || chatData?.peerUserId;
+      if (peerId) {
+        names[peerId] = resolveContactName(peerId, peer?.fullName || peer?.name || 'Contact',
+          peer?.mobileNumber || peer?.mobile?.number || peer?.phone || null,
+          { username: peer?.userName || null, hideContact: Boolean(peer?.hideContact) });
       }
     }
+    navigation.navigate('LiveLocationMap', {
+      chatId: msg?.chatId || chatData?.chatId || chatData?._id || route?.params?.chatId,
+      focusIds: [msg?.serverMessageId, msg?.messageId, msg?._id, msg?.id, msg?.tempId].filter(Boolean).map(String),
+      names,
+      currentUserId: currentUserId || null,
+    });
+  };
 
-    const address = meta?.address || msg?.payload?.address || (msg?.text !== 'Shared location' && msg?.text !== 'Location' ? msg?.text : '') || 'Shared location';
-    const mapPreviewUrl = meta?.mapPreviewUrl || msg?.mediaUrl || '';
-
+  const renderLocationMessage = (msg, isMyMessage) => {
+    // Step 35: one reader for every source — server `location`, then
+    // mediaMeta, then the coordinates in mediaUrl (old messages).
+    const info = readLocation(msg);
+    const meta = msg?.mediaMeta || msg?.payload?.mediaMeta || {};
     return (
       <LocationBubble
-        latitude={latitude}
-        longitude={longitude}
-        address={address}
-        mapPreviewUrl={mapPreviewUrl}
+        latitude={info ? info.lat : null}
+        longitude={info ? info.lng : null}
+        address={info?.address || 'Shared location'}
+        mapPreviewUrl={meta?.mapPreviewUrl || msg?.mediaUrl || ''}
+        kind={info?.kind || 'current'}
+        name={info?.name || null}
+        liveUntil={info?.liveUntil || null}
+        stoppedAt={info?.stoppedAt || null}
+        onStopLive={isMyMessage && info?.kind === 'live' ? () => confirmStopLive(msg) : null}
+        lastUpdatedAt={info?.lastUpdatedAt || null}
+        onOpenLive={info?.kind === 'live' ? () => openLiveMap(msg) : null}
         isMyMessage={isMyMessage}
         time={msg?.time}
         status={msg?.status}
@@ -8841,7 +8849,7 @@ export default function ChatScreen({ navigation, route }) {
               </View>
               <View style={{ backgroundColor: theme.colors.systemBg, paddingHorizontal: 12, paddingVertical: 6, borderRadius: 10 }}>
                 <Text maxFontSizeMultiplier={1.2} style={{ fontSize: 12, lineHeight: 17, color: theme.colors.systemText, fontFamily: 'Roboto-Regular', textAlign: 'center' }}>
-                  Messages and calls are end-to-end encrypted. Only people in this chat can read, listen to, or share them.
+                  Messages and calls are encrypted in transit between your phone and TalksTry.
                 </Text>
               </View>
             </View>

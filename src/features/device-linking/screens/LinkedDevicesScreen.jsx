@@ -177,9 +177,8 @@ export default function LinkedDevicesScreen({ navigation }) {
     <View style={styles.footer}>
       <Ionicons name="lock-closed" size={15} color={subText} style={styles.footerLock} />
       <Text style={[styles.footerText, { color: subText }]}>
-        Your personal messages are{' '}
-        <Text style={{ color: brand, fontFamily: 'Roboto-Medium' }}>end-to-end encrypted</Text>
-        {' '}on all your devices.
+        Your messages sync to all your linked devices over an{' '}
+        <Text style={{ color: brand, fontFamily: 'Roboto-Medium' }}>encrypted connection</Text>.
       </Text>
     </View>
   );

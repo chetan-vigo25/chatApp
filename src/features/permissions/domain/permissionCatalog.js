@@ -80,12 +80,15 @@ export const PERMISSION_CATALOG = Object.freeze([
   },
   {
     id: PERMISSION_IDS.LOCATION,
-    startup: true,
+    // Step 39: not on the startup screen. Asked only where it is used — the
+    // location screen in a chat, or after "Allow" on the call-location consent
+    // (which must come BEFORE the OS prompt).
+    startup: false,
     title: 'Location',
     description: 'Share your current location in a chat.',
     icon: 'location',
     accent: '#14B8A6',
-    required: true,
+    required: false,
     settingsHint: 'Enable Location access to share where you are from the attachment menu.',
   },
   {

@@ -99,6 +99,10 @@ import { dropAlternateIdTwins } from "../utils/messageIdentity";
 import { normalizeMentions } from "../utils/mentions";
 import { mergeBusinessFlag } from "../utils/businessChat";
 import { probeBusinessPeer, knownBusinessPeer } from "../utils/businessPeerProbe";
+import { buildLocationField, rawLocationOf, mergeLocationField } from "../utils/locationMessage";
+import {
+  registerLiveShare, onLiveShareAcked, onLiveShareFailed, LOCATION_PATCHED_EVENT, catchUpLiveLocations,
+} from "../services/liveLocationShare";
 
 // Module-level cache of the logged-in user (id + display name). `initializeChat`
 // used to `await AsyncStorage.getItem("userInfo")` on EVERY chat open before it
@@ -2063,7 +2067,11 @@ export default function useChatLogic({ navigation, route }) {
       const availFp = (m.mediaStatus || m.mediaUnavailableReason)
         ? `:ma${m.mediaStatus || ''}.${m.mediaUnavailableReason || ''}.${m.mediaId || ''}`
         : '';
-      const base = `${m.serverMessageId || m.id || m.tempId}:${m.status}:${m.isEdited ? 1 : 0}:${m.isDeleted ? 1 : 0}:${m.reactions ? Object.keys(m.reactions).join(',') : ''}${voFp}${callFp}${availFp}${editFingerprint(m)}`;
+      // Step 35: a location share that moved / stopped (live updates patch
+      // only `location`) — otherwise the gate swallows the patch.
+      const mloc = m.location || m.payload?.location;
+      const locFp = mloc ? `:l${mloc.lat},${mloc.lng}.${mloc.kind || ''}.${mloc.lastUpdatedAt || ''}.${mloc.stoppedAt || ''}.${mloc.liveUntil || ''}` : '';
+      const base = `${m.serverMessageId || m.id || m.tempId}:${m.status}:${m.isEdited ? 1 : 0}:${m.isDeleted ? 1 : 0}:${m.reactions ? Object.keys(m.reactions).join(',') : ''}${voFp}${callFp}${availFp}${locFp}${editFingerprint(m)}`;
       if (m.status !== 'sending' && m.status !== 'uploading') return base;
       // localThumbUri flags: locally extracted video posters land via async
       // patches on sending rows — without them in the fingerprint the gate
@@ -2985,6 +2993,10 @@ export default function useChatLogic({ navigation, route }) {
     // payload JSON is what survives a reload. See utils/mentions.
     const incomingMentions = normalizeMentions(apiMsg);
     if (incomingMentions) basePayload.mentions = incomingMentions;
+    // Step 35: the server `location` object (kind/name/live fields) — also into
+    // the payload JSON so it survives a reload (no column).
+    const incomingLocation = rawLocationOf(apiMsg);
+    if (incomingLocation) basePayload.location = incomingLocation;
 
     const normalizedPayload = normalizeMessagePayloadWithDownloadFlag(
       resolvedMessageType,
@@ -3091,6 +3103,7 @@ export default function useChatLogic({ navigation, route }) {
       // ([] / {}) = server says "no reactions" → {} so the stale local copy clears.
       reactions: apiMsg?.reactions == null ? undefined : (sanitizeReactions(apiMsg.reactions) || {}),
       mentions: incomingMentions,
+      location: incomingLocation || undefined,
       isEdited: Boolean(apiMsg?.isEdited || apiMsg?.editedAt || apiMsg?.is_edited || pendingEdit),
       editedAt: (pendingEdit ? pendingEdit.editedAt : null) || apiMsg?.editedAt || apiMsg?.edited_at || null,
       isForwarded: Boolean(apiMsg?.isForwarded || apiMsg?.is_forwarded || apiMsg?.forwarded || apiMsg?.forwardedFrom || apiMsg?.forwarded_from || apiMsg?.forwardedMessage || apiMsg?.isForwardedMessage),
@@ -4288,6 +4301,40 @@ export default function useChatLogic({ navigation, route }) {
     });
     return () => sub.remove();
   }, [refreshMessagesFromDB]);
+
+  // Step 37/38: a live share moved or stopped (services/liveLocationShare).
+  // SQLite is already patched; patch the rendered rows too so the bubble moves
+  // without a full DB re-read every few seconds.
+  useEffect(() => {
+    const sub = DeviceEventEmitter.addListener(LOCATION_PATCHED_EVENT, (evt) => {
+      const ids = new Set((evt?.ids || []).map(String));
+      (evt?.rows || []).forEach((r) => r?.id && ids.add(String(r.id)));
+      const patch = evt?.patch;
+      if (!ids.size || !patch) return;
+      setAllMessages((prev) => {
+        let hit = false;
+        const next = prev.map((m) => {
+          if (!m || (m.type || m.mediaType) !== 'location') return m;
+          const own = [m.id, m.tempId, m.serverMessageId, m.messageId, m._id, m.clientMessageId, m.payload?.tempId];
+          if (!own.some((i) => i && ids.has(String(i)))) return m;
+          const base = rawLocationOf(m) || {};
+          const location = mergeLocationField(base, { ...base, ...patch });
+          hit = true;
+          return { ...m, location, payload: m.payload ? { ...m.payload, location } : m.payload };
+        });
+        return hit ? next : prev;
+      });
+    });
+    return () => sub.remove();
+  }, []);
+
+  // Step 38: opening a chat whose live share still looks live → one
+  // message:search catch-up (moves/stops missed while closed). No-op otherwise.
+  useEffect(() => {
+    if (!chatId) return undefined;
+    const t = setTimeout(() => { catchUpLiveLocations(chatId).catch(() => {}); }, 1200);
+    return () => clearTimeout(t);
+  }, [chatId]);
 
   // Server pending-schedule list reconciled SQLite (utils/scheduledListSync):
   // rows restored after a reinstall, or cancelled on another device. Restored
@@ -7426,6 +7473,8 @@ export default function useChatLogic({ navigation, route }) {
           const targetTempId = ackClientId || tempId;
           if (!serverMessageId || !targetTempId) return;
           updateMessageStatus(targetTempId, 'sent', { messageId: serverMessageId, ...ackData });
+          // Step 37: a live share needs the server id for location:live:update.
+          if (payload?.location?.kind === 'live') onLiveShareAcked(targetTempId, serverMessageId, ack);
           // SQLite — swap `id = temp_xxx` for the canonical `server_message_id`
           // so all future actions (reply / react / read / edit / delete) use
           // the server-recognized id, not the temp one.
@@ -7484,6 +7533,7 @@ export default function useChatLogic({ navigation, route }) {
               // The server said no to THIS emit and nothing will resend it: that
               // is final, even when the row already looks uploaded/✓ locally.
               updateMessageStatus(tempId, 'failed', { refused: true });
+              if (payload?.location?.kind === 'live') onLiveShareFailed(tempId);
             }
             const refusedErr = new Error(response.message || 'send failed');
             refusedErr.autoRetry = autoRetry; // callers must not paint it failed
@@ -8001,13 +8051,19 @@ export default function useChatLogic({ navigation, route }) {
     emitCancel(serverMsgId, match?.tempId);
   }, [chatData, refreshMessagesFromDB, restoreAfterFailedCancel]);
 
-  const sendLocationMessage = useCallback(async ({ latitude, longitude, address = '', mapPreviewUrl = '' } = {}) => {
+  const sendLocationMessage = useCallback(async ({
+    latitude, longitude, address = '', mapPreviewUrl = '', kind = 'current', name = '', durationSec,
+  } = {}) => {
     if (amNotGroupMemberRef.current) return; // left / removed from group — can't send
     const lat = Number(latitude);
     const lng = Number(longitude);
     if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
       throw new Error('invalid location coordinates');
     }
+    // Step 35: the server's `location` object (APP_HANDOFF §6). mediaUrl +
+    // mediaMeta keep going out too: old builds draw the location from them.
+    const locationField = buildLocationField({ lat, lng, kind, name, address, durationSec });
+    if (!locationField) throw new Error('invalid location coordinates');
 
     const tempId = `temp_location_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     const timestamp = new Date().toISOString();
@@ -8018,7 +8074,7 @@ export default function useChatLogic({ navigation, route }) {
       chatType: chatData?.chatType || 'private',
       ...(isGrpLoc && { groupId: chatData?.groupId || chatData?.group?._id || chatIdRef.current }),
       messageType: 'location',
-      text: address || 'Shared location',
+      text: locationField.kind === 'live' ? 'Live location' : (address || 'Shared location'),
       mediaUrl: mapPreviewUrl || `https://maps.google.com/?q=${lat},${lng}`,
       mediaMeta: {
         latitude: lat,
@@ -8026,6 +8082,7 @@ export default function useChatLogic({ navigation, route }) {
         address: address || '',
         mapPreviewUrl: mapPreviewUrl || `https://maps.google.com/?q=${lat},${lng}`,
       },
+      location: locationField,
       replyTo: null,
       forwardedFrom: null,
       chatId: chatIdRef.current,
@@ -8038,13 +8095,22 @@ export default function useChatLogic({ navigation, route }) {
     onLocalOutgoingMessage({
       chatId: chatIdRef.current,
       senderId: currentUserIdRef.current,
-      text: 'Location',
+      text: locationField.kind === 'live' ? 'Live location' : 'Location',
       createdAt: timestamp,
       peerUser: chatData?.peerUser ? {
         ...chatData.peerUser,
         _id: chatData.peerUser._id || chatData.peerUser.userId || chatData.peerUser.id || null,
       } : null,
     });
+
+    // Live: draw it live straight away (liveUntil is the server's; the ack
+    // replaces this guess) and hand it to the app-wide share runner.
+    const localLocation = locationField.kind === 'live'
+      ? { ...locationField, liveUntil: new Date(Date.now() + locationField.durationSec * 1000).toISOString() }
+      : locationField;
+    if (locationField.kind === 'live') {
+      registerLiveShare({ tempId, chatId: chatIdRef.current, durationSec: locationField.durationSec, lat, lng });
+    }
 
     const localMsg = {
       id: tempId,
@@ -8055,6 +8121,7 @@ export default function useChatLogic({ navigation, route }) {
       mediaUrl: payload.mediaUrl,
       previewUrl: payload.mediaUrl,
       mediaMeta: payload.mediaMeta,
+      location: localLocation,
       time: moment(timestamp).format('hh:mm A'),
       date: moment(timestamp).format('YYYY-MM-DD'),
       senderId: currentUserIdRef.current,

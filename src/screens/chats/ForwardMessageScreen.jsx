@@ -420,6 +420,8 @@ export default function ForwardMessageScreen({ navigation, route }) {
           onPress={handleForward}
           disabled={isSending}
           activeOpacity={0.8}
+          accessibilityRole="button"
+          accessibilityLabel="Send forward"
           style={[styles.fab, { backgroundColor: theme.colors.themeColor }]}
         >
           {isSending ? (

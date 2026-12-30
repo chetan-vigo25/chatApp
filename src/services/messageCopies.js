@@ -14,6 +14,7 @@ import { getSocket, isSocketConnected } from '../Redux/Services/Socket/socket';
 import ChatCache from './ChatCache';
 import ChatDatabase from './ChatDatabase';
 import OutboxWorker from './OutboxWorker';
+import { forwardLocationField, forwardLocationText, mapsUrl } from '../utils/locationMessage';
 import {
   buildForwardMediaRef,
   getMediaItems,
@@ -108,9 +109,17 @@ export async function sendMessageCopies({ targets = [], messages = [], forwarded
       }
       const { messageType: refType, ...mediaWire } = mediaRef?.fields || {};
       const wireType = isMedia ? (refType || normaliseOutboundType(msg.type)) : (msg.type || 'text');
+      // Step 35: a forwarded / shared location is a fixed place (a live
+      // share never continues in the copy — the server does the same).
+      const fwdLocation = msg.type === 'location' ? forwardLocationField(msg) : null;
+      const copyText = fwdLocation ? forwardLocationText(msg) : (msg.text || '');
       const mediaFields = isMedia
         ? mediaWire
-        : { mediaUrl: msg.mediaUrl || '', mediaMeta: msg.mediaMeta || {} };
+        : {
+            mediaUrl: msg.mediaUrl || (fwdLocation ? mapsUrl(fwdLocation.lat, fwdLocation.lng) : ''),
+            mediaMeta: msg.mediaMeta || {},
+            ...(fwdLocation ? { location: fwdLocation } : {}),
+          };
 
       // Forward only: the ORIGINAL sender (never the forwarder). Only a real
       // Mongo ObjectId may go on the wire — the backend stores it as a ref.
@@ -127,7 +136,7 @@ export async function sendMessageCopies({ targets = [], messages = [], forwarded
       const sendPayload = isGroup
         ? {
             groupId,
-            text: msg.text || '',
+            text: copyText,
             messageType: wireType,
             ...mediaFields,
             ...forwardFields,
@@ -142,7 +151,7 @@ export async function sendMessageCopies({ targets = [], messages = [], forwarded
             receiverId,
             messageType: wireType,
             chatType: 'private',
-            text: msg.text || '',
+            text: copyText,
             ...mediaFields,
             ...forwardFields,
             chatId,
@@ -158,10 +167,11 @@ export async function sendMessageCopies({ targets = [], messages = [], forwarded
         id: tempId,
         tempId,
         clientMessageId: tempId,
-        text: msg.text || '',
+        text: copyText,
         type: msg.type || 'text',
         mediaUrl: msg.mediaUrl || '',
         mediaMeta: msg.mediaMeta || {},
+        ...(fwdLocation ? { location: fwdLocation } : {}),
         ...(msg.mediaThumbnailUrl ? { mediaThumbnailUrl: msg.mediaThumbnailUrl } : {}),
         // The bubble keeps the source's local media for an instant preview;
         // the ids are the server's, so a later reconcile matches them.

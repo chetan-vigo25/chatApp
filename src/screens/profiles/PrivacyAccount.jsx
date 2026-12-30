@@ -16,6 +16,10 @@ import { useTheme } from "../../contexts/ThemeContext";
 import { Ionicons, FontAwesome6 } from "@expo/vector-icons";
 import { profileDetail } from "../../Redux/Reducer/Profile/Profile.reducer";
 import { setHideContact } from "../../Redux/Services/Profile/Profile.Services";
+import {
+  getCallLocationConsent, refreshCallLocationConsent, saveCallLocationConsent, subscribeCallLocationConsent,
+} from "../../utils/callLocationConsent";
+import { ensurePermission, PERMISSION_IDS } from "../../features/permissions/ensurePermission";
 
 // Privacy & Account hub — groups account-level privacy controls and the
 // destructive "Delete account" entry point (WhatsApp-style).
@@ -28,6 +32,38 @@ export default function PrivacyAccount({ navigation }) {
   const [hideContact, setHide] = useState(Boolean(profile?.privacySettings?.hideContact));
   const [busy, setBusy] = useState(false);
   const [isOnline, setIsOnline] = useState(true);
+  // Step 39: "Save my location on calls" — the account-level consent.
+  const [callLoc, setCallLoc] = useState(getCallLocationConsent());
+  const [callLocBusy, setCallLocBusy] = useState(false);
+
+  useEffect(() => {
+    const unsub = subscribeCallLocationConsent((v) => setCallLoc(v));
+    refreshCallLocationConsent().then((v) => setCallLoc(v || getCallLocationConsent())).catch(() => {});
+    return unsub;
+  }, []);
+
+  const onToggleCallLocation = async (next) => {
+    if (callLocBusy) return;
+    if (!isOnline) {
+      Alert.alert('You are offline', 'Connect to the internet to change this setting.');
+      return;
+    }
+    setCallLocBusy(true);
+    const r = await saveCallLocationConsent(next);
+    setCallLocBusy(false);
+    if (!r.ok) {
+      if (r.conflict && next) { navigation.navigate('CallLocationConsent'); return; }
+      Alert.alert('Could not update', 'Please try again.');
+      return;
+    }
+    if (next) {
+      // OS prompt only after the yes (while-in-use). A no there = no location, calls unchanged.
+      await ensurePermission(PERMISSION_IDS.LOCATION, {
+        purpose: 'Allow location access so TalksTry can save where you are when you make or answer a call.',
+      }).catch(() => false);
+    }
+  };
+  const callLocOn = callLoc?.status === 'granted';
 
   // Keep the switch in step with the server after a profileDetail() refresh.
   useEffect(() => {
@@ -217,6 +253,39 @@ export default function PrivacyAccount({ navigation }) {
               </View>
             )}
           </TouchableOpacity>
+        </View>
+
+        <View style={[styles.sectionCard, { backgroundColor: cardBg, marginBottom: 12 }]}>
+          <View style={styles.menuItem}>
+            <View style={styles.menuIconWrap}>
+              <Ionicons name="location-outline" size={23} color={iconColor} />
+            </View>
+            <View style={styles.menuTextWrap}>
+              <Text style={[styles.menuLabel, { color: primaryText }]}>Save my location on calls</Text>
+              <Text style={[styles.menuSubtitle, { color: subText }]} accessibilityLabel="Call location status">
+                {callLocOn
+                  ? "On — saved only when you make or answer a call"
+                  : callLoc?.status === 'declined'
+                    ? "Off — no location is saved with your calls"
+                    : "Not chosen yet — off until you allow it"}
+              </Text>
+            </View>
+            {callLocBusy ? (
+              <ActivityIndicator size="small" color={theme.colors.primary} />
+            ) : (
+              <View style={!isOnline || !callLoc ? { opacity: theme.colors.disabledOpacity } : null}>
+                <Switch
+                  value={callLocOn}
+                  onValueChange={onToggleCallLocation}
+                  disabled={callLocBusy || !isOnline || !callLoc}
+                  trackColor={{ false: theme.colors.border, true: theme.colors.primary }}
+                  thumbColor="#ffffff"
+                  ios_backgroundColor={theme.colors.border}
+                  accessibilityLabel="Save my location on calls"
+                />
+              </View>
+            )}
+          </View>
         </View>
 
         <View style={[styles.sectionCard, { backgroundColor: cardBg }]}>

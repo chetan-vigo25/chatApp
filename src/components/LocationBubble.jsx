@@ -1,4 +1,7 @@
-import React, { memo, useMemo, useState, useCallback } from 'react';
+import React, { memo, useMemo, useState, useCallback, useEffect } from 'react';
+import moment from 'moment';
+import { isLiveNow, updatedAgoText } from '../utils/locationMessage';
+import { tileUrl } from '../utils/mapTiles';
 import { View, Text, Image, TouchableOpacity, Linking, Platform, StyleSheet } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 
@@ -37,11 +40,10 @@ const getTileGrid = (lat, lng, zoom = 15) => {
     for (let col = 0; col < GRID; col++) {
       const tileX = startX + col;
       const tileY = startY + row;
-      // Use multiple OSM tile subdomains for parallel loading
-      const subdomain = ['a', 'b', 'c'][(col + row) % 3];
+      // One tile source for the whole app (utils/mapTiles).
       tiles.push({
         key: `${tileX}-${tileY}`,
-        uri: `https://${subdomain}.tile.openstreetmap.org/${zoom}/${tileX}/${tileY}.png`,
+        uri: tileUrl(zoom, tileX, tileY),
         col,
         row,
       });
@@ -65,13 +67,51 @@ const LocationBubble = memo(function LocationBubble({
   status,
   isEdited,
   themeColors,
+  // Step 35 (server `location`): 'current' | 'place' | 'live'
+  kind = 'current',
+  name = null,
+  liveUntil = null,
+  stoppedAt = null,
+  onStopLive = null, // Step 37: my own running share
+  lastUpdatedAt = null, // Step 38
+  onOpenLive = null, // Step 38: a live share (running or ended) opens the in-app live map
 }) {
   const lat = Number(latitude) || 0;
   const lng = Number(longitude) || 0;
   // Consider valid if at least one coordinate is non-zero, OR if both were explicitly provided
   const hasCoords = (latitude != null && longitude != null) && (lat !== 0 || lng !== 0);
 
-  const displayAddress = address || 'Shared location';
+  // Live is worked out at draw time (never stored): re-render once when the
+  // share runs out, so the bubble flips to "ended" with no new data.
+  const [, setTick] = useState(0);
+  const live = kind === 'live' && isLiveNow({ kind, liveUntil, stoppedAt });
+  useEffect(() => {
+    if (!live || !liveUntil) return undefined;
+    const ms = Math.min(liveUntil - Date.now() + 250, 2147000000);
+    if (ms <= 0) return undefined;
+    const t = setTimeout(() => setTick((n) => n + 1), ms);
+    return () => clearTimeout(t);
+  }, [live, liveUntil]);
+  // "Updated 3 min ago" is relative: redraw it every 30 s while the share runs
+  // (a render clock only — nothing is fetched).
+  useEffect(() => {
+    if (!live) return undefined;
+    const iv = setInterval(() => setTick((n) => n + 1), 30000);
+    return () => clearInterval(iv);
+  }, [live]);
+
+  let displayAddress = address || 'Shared location';
+  let subLine = null;
+  if (kind === 'place' && name) {
+    displayAddress = name;
+    subLine = address || null;
+  } else if (kind === 'live') {
+    displayAddress = 'Live location';
+    const ago = live ? updatedAgoText(lastUpdatedAt) : null;
+    subLine = live
+      ? `Live until ${moment(liveUntil).format('hh:mm A')}${ago ? ` · ${ago}` : ''}`
+      : 'Live location ended';
+  }
 
   // Compute tile grid and pin position once
   const mapData = useMemo(() => {
@@ -124,8 +164,10 @@ const LocationBubble = memo(function LocationBubble({
 
   return (
     <TouchableOpacity
-      onPress={openMap}
+      onPress={kind === 'live' && onOpenLive ? onOpenLive : openMap}
       activeOpacity={0.85}
+      accessibilityRole="button"
+      accessibilityLabel="Location message"
       style={[
         styles.container,
         {
@@ -196,7 +238,7 @@ const LocationBubble = memo(function LocationBubble({
       {/* Address section */}
       <View style={styles.addressBar}>
         <View style={styles.addressIconWrap}>
-          <Ionicons name="location" size={18} color="#E53935" />
+          <Ionicons name={kind === 'live' ? 'navigate' : 'location'} size={18} color={kind === 'live' && live ? '#25D366' : '#E53935'} />
         </View>
         <View style={styles.addressTextWrap}>
           <Text
@@ -205,13 +247,35 @@ const LocationBubble = memo(function LocationBubble({
           >
             {displayAddress}
           </Text>
-          {hasCoords && (
+          {subLine ? (
+            <View style={styles.subRow}>
+              {kind === 'live' && live ? <View style={styles.liveDot} /> : null}
+              <Text
+                style={[styles.coordsText, styles.subText, { color: isMyMessage ? 'rgba(255,255,255,0.75)' : (themeColors?.placeHolderTextColor || '#8696A0') }]}
+                numberOfLines={2}
+                accessibilityLabel="Location status"
+              >
+                {subLine}
+              </Text>
+            </View>
+          ) : hasCoords && (
             <Text style={[styles.coordsText, { color: isMyMessage ? 'rgba(255,255,255,0.6)' : (themeColors?.placeHolderTextColor || '#8696A0') }]}>
               {lat.toFixed(4)}, {lng.toFixed(4)}
             </Text>
           )}
         </View>
       </View>
+      {live && isMyMessage && onStopLive ? (
+        <TouchableOpacity
+          onPress={onStopLive}
+          activeOpacity={0.7}
+          style={styles.stopBtn}
+          accessibilityRole="button"
+          accessibilityLabel="Stop sharing"
+        >
+          <Text style={styles.stopText}>Stop sharing</Text>
+        </TouchableOpacity>
+      ) : null}
     </TouchableOpacity>
   );
 });
@@ -302,6 +366,16 @@ const styles = StyleSheet.create({
     fontSize: 13,
     lineHeight: 17,
   },
+  subRow: { flexDirection: 'row', alignItems: 'center', marginTop: 1 },
+  subText: { fontSize: 11.5, marginTop: 0 },
+  stopBtn: {
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: 'rgba(255,255,255,0.18)',
+    paddingVertical: 9,
+    alignItems: 'center',
+  },
+  stopText: { fontFamily: 'Roboto-Medium', fontSize: 13.5, color: '#FF8A80' },
+  liveDot: { width: 7, height: 7, borderRadius: 4, backgroundColor: '#25D366', marginRight: 5 },
   coordsText: {
     fontFamily: 'Roboto-Regular',
     fontSize: 10,

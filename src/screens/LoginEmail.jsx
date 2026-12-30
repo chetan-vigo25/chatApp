@@ -470,7 +470,7 @@ export default function LoginEmail({ navigation, route }) {
           )}
 
           <Text style={[styles.footer, { color: secondaryText }]}>
-            Protected by end-to-end encryption
+            Your connection is encrypted
           </Text>
         </View>
       </KeyboardAvoidingView>
