@@ -25,6 +25,8 @@ export default function DeletedChatsPassword({ navigation }) {
   // password into the 2-step password, so 2-step must be set up first.
   const [twoStepSet, setTwoStepSet] = useState(false);
   const [armedConfig, setArmedConfig] = useState(null);
+  // Phase 10 Step 2: settings.chat.deleteAllChats (server wins over the stored config).
+  const [serverAll, setServerAll] = useState(null);
   const [pwd, setPwd] = useState('');
   const [confirmPwd, setConfirmPwd] = useState('');
   const [showPwd, setShowPwd] = useState(false);
@@ -57,6 +59,7 @@ export default function DeletedChatsPassword({ navigation }) {
         setHasPassword(flag);
         setTwoStepSet(!!(two.enabled && two.hasPassword));
         setArmedConfig(config);
+        setServerAll(typeof chat.deleteAllChats === 'boolean' ? chat.deleteAllChats : null);
       } catch {
         /* leave defaults */
       } finally {
@@ -376,6 +379,7 @@ export default function DeletedChatsPassword({ navigation }) {
   const renderArmed = () => {
     if (!hasPassword) return null;
     const count = armedConfig?.chatIds?.length || 0;
+    const isAll = serverAll !== null ? serverAll : armedConfig?.all === true;
     const scopeLabel = armedConfig?.scope === 'everyone' ? 'For everyone' : 'For me';
     return (
       <View style={styles.section}>
@@ -393,10 +397,10 @@ export default function DeletedChatsPassword({ navigation }) {
             <View style={styles.rowTextWrap}>
               <View style={styles.flex}>
                 <Text style={[styles.rowLabel, { color: primaryText }]}>
-                  {count > 0 ? `${count} chat${count === 1 ? '' : 's'} armed` : 'No chats selected yet'}
+                  {isAll ? 'All chats, including new ones' : (count > 0 ? `${count} chat${count === 1 ? '' : 's'} armed` : 'No chats selected yet')}
                 </Text>
                 <Text style={[styles.rowSub, { color: subText }]}>
-                  {count > 0
+                  {(isAll || count > 0)
                     ? `${scopeLabel} · tap to change chats or delete type`
                     : 'Tap to choose chats and the delete type'}
                 </Text>

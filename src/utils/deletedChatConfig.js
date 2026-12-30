@@ -31,10 +31,14 @@ const normalizeScope = (scope) => (scope === 'everyone' ? 'everyone' : 'me');
 const normalizeIds = (ids) =>
   Array.from(new Set((Array.isArray(ids) ? ids : []).map((id) => String(id)).filter(Boolean)));
 
-// Persist the armed selection. Pass { scope, chatIds }.
-export async function saveDeletedChatConfig({ scope, chatIds } = {}) {
+// Persist the armed selection. Pass { scope, all, chatIds }.
+// `all` (Phase 10 Step 2) mirrors the account setting settings.chat.deleteAllChats:
+// every chat the user has when the password is entered — including chats that
+// start later — is deleted, whatever is in chatIds.
+export async function saveDeletedChatConfig({ scope, all = false, chatIds } = {}) {
   const payload = {
     scope: normalizeScope(scope),
+    all: all === true,
     chatIds: normalizeIds(chatIds),
     updatedAt: Date.now(),
   };
@@ -47,15 +51,18 @@ export async function saveDeletedChatConfig({ scope, chatIds } = {}) {
 }
 
 // Read the armed selection back, or null if nothing has been configured.
+// With `all` on, an empty chatIds is still a config.
 export async function getDeletedChatConfig() {
   try {
     const raw = await AsyncStorage.getItem(DELETED_CHAT_CONFIG_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw);
     const chatIds = normalizeIds(parsed?.chatIds);
-    if (chatIds.length === 0) return null;
+    const all = parsed?.all === true;
+    if (!all && chatIds.length === 0) return null;
     return {
       scope: normalizeScope(parsed?.scope),
+      all,
       chatIds,
       updatedAt: Number(parsed?.updatedAt) || 0,
     };

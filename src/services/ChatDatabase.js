@@ -3097,6 +3097,31 @@ const clearChat = async (chatId, clearedAt = null) => {
   });
 };
 
+// Phase 10 Step 1 — an admin brought this chat back (chat:restored, or the
+// REST list says clearedAt:null while we still hold a local clear). Undo the
+// local clear: cleared_at → 0 (chat_meta, chats and the memo), forget the
+// "reached the first message" flag, and drop every server-backed row so the
+// next fetch rebuilds the history from page 1 without a hole. Unsent rows
+// (temp ids / pending / failed / uploading …) and the outbox are kept.
+const UNSENT_STATUSES = ['pending', 'sending', 'queued', 'failed', 'uploading', 'processing', 'paused', 'scheduled', 'cancelled'];
+const resetChatAfterRestore = async (chatId) => {
+  if (!chatId) return;
+  const key = String(chatId);
+  await runExclusive(async () => {
+    const db = await getDB();
+    const unsent = UNSENT_STATUSES.map((s) => `'${s}'`).join(',');
+    await db.runAsync(
+      `DELETE FROM messages WHERE chat_id = $c AND (server_message_id IS NOT NULL
+         OR NOT (id LIKE 'temp_%' OR IFNULL(status, '') IN (${unsent})))`,
+      { $c: key },
+    );
+    await db.runAsync(`UPDATE chat_meta SET cleared_at = 0, updated_at = $n WHERE chat_id = $c`, { $c: key, $n: Date.now() });
+    try { await db.runAsync(`UPDATE chats SET cleared_at = 0 WHERE chat_id = $c`, { $c: key }); } catch {}
+    _clearedAtCache.set(key, 0);
+  });
+  await setHistoryFullyLoaded(key, false);
+};
+
 // Synchronous read of the memoized value. Returns `null` (NOT 0) when this chat
 // has never been read — callers must treat null as "unknown, go async", because
 // 0 is a legitimate value meaning "never cleared".
@@ -5051,7 +5076,7 @@ export default {
   applyMediaAttached,
   getDB, upsertMessage, upsertMessages, acknowledgeMessage, updateMessageStatus, clearScheduleData, getPendingScheduledRows,
   loadMessages, loadMessagesWithReplies, getMessage, messageExists, findTempRowByContent, findPendingRowByMediaId, getLatestMessage, getLatestSenderName, patchCallDetails, patchMessageLocation, getLocationRows, getChatsWithLiveLocation, getLatestSeq, getRecentSeqHole, getOldestSeq, isHistoryFullyLoaded, setHistoryFullyLoaded, getAllChatIds, getChatActivityMap, getOldestMessageTimestamp, getMessageCount, searchMessages, searchAllMessages, getClearedAt, getClearedAtSync,
-  markMessageDeleted, deleteMessageForMe, restoreDeletedMessage, clearChat, deduplicateChat,
+  markMessageDeleted, deleteMessageForMe, restoreDeletedMessage, clearChat, resetChatAfterRestore, deduplicateChat,
   registerDeletedForMe, isDeletedForMe, ensureDeletedForMeLoaded,
   updateReactions, updateMessageEdit, updateMessageViewOnce, updateMessageMediaUrl, setMessageLocalUri, updateGroupMessageTracking, applyGroupReceipt, bulkUpdateStatus,
   saveReplyData, getReplyData,

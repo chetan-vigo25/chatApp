@@ -349,23 +349,32 @@ export default function AppLockGate() {
   // destination — so an observer can't tell which one was entered. The only
   // difference is invisible: when `purge` is true the armed chats are deleted
   // and the panic password is consumed + promoted to the 2-step password.
-  const runUnlockSequence = useCallback(async (candidate, purge) => {
+  // Phase 10 Step 2: `deleteAllChats` comes from the verify answer (the account
+  // setting wins over the stored config). With it on, the purge runs even when
+  // nothing is stored on this phone (scope then defaults to "For me"). The
+  // password is consumed ONLY after the delete request succeeded — if it
+  // failed, the chats are still there and the panic password must keep working.
+  const runUnlockSequence = useCallback(async (candidate, purge, deleteAllChats = null) => {
     setPurging(true);
     setPurgeStage('deleting');
     setPurgeProgress({ done: 0, total: 0 });
 
     const work = (async () => {
       try {
+        let purgeOk = true;
         if (purge) {
           const config = await getDeletedChatConfig();
-          if (config?.chatIds?.length) {
-            await executeDeletedChatPurge({
-              chatIds: config.chatIds,
-              scope: config.scope,
+          const all = typeof deleteAllChats === 'boolean' ? deleteAllChats : config?.all === true;
+          if (all || config?.chatIds?.length) {
+            const result = await executeDeletedChatPurge({
+              all,
+              chatIds: config?.chatIds || [],
+              scope: config?.scope || 'me',
               onProgress: (done, total) => setPurgeProgress({ done, total }),
               // Drop each purged chat from the in-memory list immediately.
               onChatDeleted: (chatId) => { try { removeChat?.(chatId); } catch {} },
             });
+            purgeOk = result?.ok === true;
           }
         }
         // Reload the chat list and HOLD until it resolves — for the panic path
@@ -374,7 +383,7 @@ export default function AppLockGate() {
         setPurgeStage('reloading');
         try { await dispatch(chatListData('')); } catch {}
 
-        if (purge) {
+        if (purge && purgeOk) {
           // 1) Reset the deleted-chats password (single-use).
           try { await updateUserSettings({ chat: { deletedPassword: null } }); } catch {}
           // 2) Promote the entered password to this platform's app-lock password.
@@ -416,10 +425,11 @@ export default function AppLockGate() {
       // Race both verifications. The candidate may match either the
       // 2-step password (normal unlock) or the deleted-chats password
       // (unlock AND jump straight into the delete-chats flow).
-      const [twoStepOk, deletedOk] = await Promise.all([
+      const [twoStepOk, deletedRes] = await Promise.all([
         verifyTwoStepPassword(candidate),
         verifyDeletedPassword(candidate),
       ]);
+      const deletedOk = deletedRes?.valid === true;
 
       if (twoStepOk || deletedOk) {
         setPwd('');
@@ -431,7 +441,7 @@ export default function AppLockGate() {
         // indistinguishable. `runUnlockSequence` owns unlocking; only when the
         // deleted-chats password matched does it actually purge (invisibly).
         setSubmitting(false);
-        await runUnlockSequence(candidate, deletedOk);
+        await runUnlockSequence(candidate, deletedOk, deletedRes?.deleteAllChats ?? null);
         return;
       }
 

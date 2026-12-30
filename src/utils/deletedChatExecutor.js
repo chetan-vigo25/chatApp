@@ -17,36 +17,52 @@ const normalizeId = (id) => (id == null ? '' : String(id));
 // the row from the in-memory realtime list immediately.
 //
 // onProgress(done, total) is invoked around the local cleanup loop.
-// Returns { total, failures, deleted, deletedChatIds }.
-export async function executeDeletedChatPurge({ chatIds, scope, onProgress, onChatDeleted } = {}) {
+//
+// Phase 10 Step 2 — `all`: the account setting deleteAllChats is on. The server
+// then deletes EVERY chat the user has at that moment (right after a correct
+// password), whatever is in chatIds, and lists them all in deletedChatIds. So
+// an empty list is not a reason to stop, and the local cleanup must follow
+// deletedChatIds, not the ids we sent.
+//
+// Returns { ok, total, failures, deleted, deletedChatIds }. `ok` is false when
+// the request failed — the caller must then keep the password.
+const PURGE_TIMEOUT_MS = 120000;
+
+export async function executeDeletedChatPurge({ chatIds, scope, all = false, onProgress, onChatDeleted } = {}) {
   const ids = Array.from(new Set((Array.isArray(chatIds) ? chatIds : []).map(normalizeId).filter(Boolean)));
-  if (ids.length === 0) return { total: 0, failures: 0, deleted: 0, deletedChatIds: [] };
+  const wantAll = all === true;
+  if (!wantAll && ids.length === 0) return { ok: true, total: 0, failures: 0, deleted: 0, deletedChatIds: [] };
 
   const endpoint = scope === 'everyone' ? 'user/chat/delete/bulk/everyone' : 'user/chat/delete/bulk';
+  const body = wantAll ? { all: true, ...(ids.length ? { chatIds: ids } : {}) } : { chatIds: ids };
+  const failedResult = { ok: false, total: ids.length, failures: ids.length, deleted: 0, deletedChatIds: [] };
 
   let deletedChatIds = [];
+  let failures = 0;
   try {
-    const response = await apiCall('POST', endpoint, { chatIds: ids });
-    const failed = response && (
+    const response = await apiCall('POST', endpoint, body, { timeout: PURGE_TIMEOUT_MS });
+    const failed = !response || (
       response.success === false ||
       response.status === false ||
       response.ok === false ||
       response.error
     );
-    if (failed) {
-      return { total: ids.length, failures: ids.length, deleted: 0, deletedChatIds: [] };
-    }
+    if (failed) return failedResult;
     const data = response?.data || {};
-    deletedChatIds = Array.isArray(data.deletedChatIds)
-      ? data.deletedChatIds.map(normalizeId).filter(Boolean)
-      : ids;
+    if (Array.isArray(data.deletedChatIds)) {
+      deletedChatIds = data.deletedChatIds.map(normalizeId).filter(Boolean);
+    } else {
+      deletedChatIds = wantAll ? [] : ids;
+    }
+    failures = Array.isArray(data.failed)
+      ? data.failed.length
+      : (wantAll ? 0 : Math.max(0, ids.length - deletedChatIds.length));
   } catch {
     // Server call failed entirely — nothing was deleted server-side.
-    return { total: ids.length, failures: ids.length, deleted: 0, deletedChatIds: [] };
+    return failedResult;
   }
 
   // Local cleanup — ONLY for chats the server actually deleted.
-  let failures = ids.length - deletedChatIds.length;
   for (let i = 0; i < deletedChatIds.length; i++) {
     const chatId = deletedChatIds[i];
     if (typeof onProgress === 'function') onProgress(i, deletedChatIds.length);
@@ -59,5 +75,5 @@ export async function executeDeletedChatPurge({ chatIds, scope, onProgress, onCh
   }
 
   if (typeof onProgress === 'function') onProgress(deletedChatIds.length, deletedChatIds.length);
-  return { total: ids.length, failures, deleted: deletedChatIds.length, deletedChatIds };
+  return { ok: true, total: wantAll ? deletedChatIds.length : ids.length, failures, deleted: deletedChatIds.length, deletedChatIds };
 }

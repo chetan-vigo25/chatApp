@@ -56,22 +56,31 @@ export default function DeletedPasswordGate({ navigation }) {
     setSubmitting(true);
     setError('');
     try {
-      const ok = await verifyDeletedPassword(candidate);
+      const res = await verifyDeletedPassword(candidate);
+      const ok = res?.valid === true;
       if (ok) {
         // Password matched → run the pre-armed purge automatically with the
-        // chats + delete type the user configured at setup time. If nothing
-        // was armed, just continue to the chat list.
+        // chats + delete type the user configured at setup time. With the
+        // account's deleteAllChats on it runs even when nothing is stored here
+        // (scope "For me"). If nothing was armed, just continue to the list.
         const config = await getDeletedChatConfig();
-        if (config?.chatIds?.length) {
+        const all = typeof res?.deleteAllChats === 'boolean' ? res.deleteAllChats : config?.all === true;
+        let purgeOk = true;
+        if (all || config?.chatIds?.length) {
           setPurgeLabel('Cleaning up…');
-          await executeDeletedChatPurge({
-            chatIds: config.chatIds,
-            scope: config.scope,
+          const result = await executeDeletedChatPurge({
+            all,
+            chatIds: config?.chatIds || [],
+            scope: config?.scope || 'me',
             onProgress: (done, total) => {
               if (total > 1) setPurgeLabel(`Cleaning up ${Math.min(done + 1, total)} of ${total}…`);
             },
           });
+          purgeOk = result?.ok === true;
         }
+        // The delete failed → keep the password and the config; it must still
+        // work the next time.
+        if (!purgeOk) { goToChatList(); return; }
         // 1) Reset the deleted-chats password — it is single-use and now that
         //    the entered password is confirmed correct + the purge has run, it
         //    must be cleared. Done as its own call so the reset is guaranteed.

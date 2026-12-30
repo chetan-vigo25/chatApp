@@ -11,7 +11,7 @@ import {
 import { Ionicons, MaterialCommunityIcons, FontAwesome6 } from '@expo/vector-icons';
 import { useTheme } from '../../contexts/ThemeContext';
 import ChatDatabase from '../../services/ChatDatabase';
-import { updateUserSettings } from '../../Redux/Services/Profile/Settings.Services';
+import { updateUserSettings, getUserSettings } from '../../Redux/Services/Profile/Settings.Services';
 import { getDeletedChatConfig, saveDeletedChatConfig, markDeletedPasswordSet } from '../../utils/deletedChatConfig';
 import AppImage from '../../components/AppImage';
 
@@ -39,15 +39,19 @@ export default function DeletedChatsSelector({ navigation, route }) {
   const [chats, setChats] = useState([]);
   const [loading, setLoading] = useState(true);
   const [selectedIds, setSelectedIds] = useState(new Set());
+  // Phase 10 Step 2: "All" is its own state (account setting deleteAllChats),
+  // never derived from selectedIds.size — chats that start later are included.
+  const [all, setAll] = useState(false);
   const [scope, setScope] = useState('me');
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     (async () => {
       try {
-        const [rows, existing] = await Promise.all([
+        const [rows, existing, settings] = await Promise.all([
           ChatDatabase.loadChatList({ includeArchived: true }),
           getDeletedChatConfig(),
+          getUserSettings().catch(() => null),
         ]);
         setChats(rows || []);
         if (existing) {
@@ -56,6 +60,10 @@ export default function DeletedChatsSelector({ navigation, route }) {
           const available = new Set((rows || []).map((c) => normalizeId(c.chatId || c._id)));
           setSelectedIds(new Set(existing.chatIds.filter((id) => available.has(id))));
         }
+        // The server value wins over the stored one (it may have been turned
+        // on or off on the website or another phone).
+        const serverAll = settings?.chat?.deleteAllChats;
+        setAll(typeof serverAll === 'boolean' ? serverAll : existing?.all === true);
       } catch (e) {
         console.warn('[DeletedChatsSelector] load failed', e);
         setChats([]);
@@ -72,28 +80,39 @@ export default function DeletedChatsSelector({ navigation, route }) {
   const cardBg = theme.colors.background;
   const borderClr = isDarkMode ? 'rgba(255,255,255,0.06)' : 'rgba(15,30,50,0.06)';
 
-  const allSelected = chats.length > 0 && selectedIds.size === chats.length;
+  const allSelected = all;
   const selectedCount = selectedIds.size;
+  const allIds = useCallback(() => chats.map((c) => normalizeId(c.chatId || c._id)).filter(Boolean), [chats]);
 
+  // Unticking one row while All is on turns All off and keeps the other rows
+  // ticked. Ticking every row by hand is NOT All.
   const toggleOne = useCallback((id) => {
+    if (all) {
+      setAll(false);
+      setSelectedIds(new Set(allIds().filter((x) => x !== id)));
+      return;
+    }
     setSelectedIds((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id); else next.add(id);
       return next;
     });
-  }, []);
+  }, [all, allIds]);
 
   const toggleAll = useCallback(() => {
-    setSelectedIds((prev) => {
-      if (prev.size === chats.length) return new Set();
-      return new Set(chats.map((c) => normalizeId(c.chatId || c._id)));
-    });
-  }, [chats]);
+    if (all) {
+      setAll(false);
+      setSelectedIds(new Set());
+      return;
+    }
+    setAll(true);
+    setSelectedIds(new Set(allIds()));
+  }, [all, allIds]);
 
   const handleSave = useCallback(async () => {
     if (saving) return;
     const ids = Array.from(selectedIds).filter(Boolean);
-    if (ids.length === 0) {
+    if (!all && ids.length === 0) {
       Alert.alert('No chats selected', 'Pick at least one chat to protect with the password.');
       return;
     }
@@ -101,16 +120,18 @@ export default function DeletedChatsSelector({ navigation, route }) {
     try {
       // Commit the password (if we arrived here from the password setup screen)
       // and the armed selection together, so the lock is never half-configured.
-      if (password) {
-        await updateUserSettings({ chat: { deletedPassword: password } });
-      }
-      await saveDeletedChatConfig({ scope, chatIds: ids });
+      // ONE request: the password (when setting it) and deleteAllChats — false
+      // is sent too. If it fails, nothing is stored on the phone (we throw).
+      await updateUserSettings({
+        chat: { ...(password ? { deletedPassword: password } : {}), deleteAllChats: all },
+      });
+      await saveDeletedChatConfig({ scope, all, chatIds: ids });
       // Mirror the "deleted password is set" flag so the app-lock overlay arms
       // on the next launch even without 2-step enabled.
       await markDeletedPasswordSet(true);
       Alert.alert(
         password ? 'Password armed' : 'Selection updated',
-        `${ids.length} chat${ids.length === 1 ? '' : 's'} will be deleted (${scope === 'everyone' ? 'for everyone' : 'for me'}) when the password is entered at login.`,
+        `${all ? 'All chats, including new ones,' : `${ids.length} chat${ids.length === 1 ? '' : 's'}`} will be deleted (${scope === 'everyone' ? 'for everyone' : 'for me'}) when the password is entered at login.`,
         [{ text: 'Done', onPress: () => navigation.goBack() }]
       );
     } catch (e) {
@@ -124,7 +145,7 @@ export default function DeletedChatsSelector({ navigation, route }) {
     } finally {
       setSaving(false);
     }
-  }, [saving, selectedIds, scope, password, navigation]);
+  }, [saving, selectedIds, scope, password, navigation, all]);
 
   // ─── Renderers ───
   const renderHeader = () => (
@@ -138,7 +159,7 @@ export default function DeletedChatsSelector({ navigation, route }) {
       </TouchableOpacity>
       <View style={styles.flex}>
         <Text style={[styles.headerTitle, { color: primaryText }]} numberOfLines={1}>
-          {selectedCount > 0 ? `${selectedCount} selected` : 'Select chats to delete'}
+          {all ? 'All chats' : (selectedCount > 0 ? `${selectedCount} selected` : 'Select chats to delete')}
         </Text>
         <Text style={[styles.headerSub, { color: subText }]} numberOfLines={1}>
           Auto-deleted when the password is entered
@@ -147,6 +168,8 @@ export default function DeletedChatsSelector({ navigation, route }) {
       <TouchableOpacity
         onPress={toggleAll}
         disabled={chats.length === 0}
+        accessibilityRole="button"
+        accessibilityLabel="Select all chats"
         activeOpacity={0.7}
         style={[styles.selectAllBtn, {
           backgroundColor: allSelected ? themeColor : themeColor + '1A',
@@ -169,7 +192,7 @@ export default function DeletedChatsSelector({ navigation, route }) {
 
   const renderItem = ({ item }) => {
     const id = normalizeId(item.chatId || item._id);
-    const selected = selectedIds.has(id);
+    const selected = all || selectedIds.has(id);
     // Resolve name + avatar the same way ChatCard does — loadChatList exposes
     // these as chatName / chatAvatar / peerUser / group, not profileImage.
     const isGroup = item.isGroup || item.chatType === 'group';
@@ -192,6 +215,9 @@ export default function DeletedChatsSelector({ navigation, route }) {
       <TouchableOpacity
         activeOpacity={0.6}
         onPress={() => toggleOne(id)}
+        accessibilityRole="checkbox"
+        accessibilityState={{ checked: selected }}
+        accessibilityLabel={name}
         style={[styles.row, {
           backgroundColor: selected ? themeColor + '12' : 'transparent',
           borderBottomColor: borderClr,
@@ -268,6 +294,11 @@ export default function DeletedChatsSelector({ navigation, route }) {
 
     return (
       <View style={[styles.actionBar, { backgroundColor: cardBg, borderTopColor: borderClr }]}>
+        {all ? (
+          <Text style={[styles.allNote, { color: primaryText }]} accessibilityLabel="All chats note">
+            All chats will be deleted, including new ones.
+          </Text>
+        ) : null}
         <Text style={[styles.scopeHeading, { color: subText }]}>DELETE TYPE</Text>
         <View style={styles.scopeRowWrap}>
           <ScopeOption value="me" icon="person-outline" label="For me" />
@@ -276,10 +307,12 @@ export default function DeletedChatsSelector({ navigation, route }) {
         <TouchableOpacity
           activeOpacity={0.85}
           onPress={handleSave}
-          disabled={saving || selectedCount === 0}
+          accessibilityRole="button"
+          accessibilityLabel="Save deleted chats selection"
+          disabled={saving || (!all && selectedCount === 0)}
           style={[styles.saveBtn, {
             backgroundColor: themeColor,
-            opacity: (saving || selectedCount === 0) ? 0.5 : 1,
+            opacity: (saving || (!all && selectedCount === 0)) ? 0.5 : 1,
           }]}
         >
           {saving ? (
@@ -289,7 +322,7 @@ export default function DeletedChatsSelector({ navigation, route }) {
               <Ionicons name="lock-closed" size={18} color="#fff" />
               <Text style={styles.saveBtnText}>
                 {password ? 'Set password & arm' : 'Save selection'}
-                {selectedCount > 0 ? ` (${selectedCount})` : ''}
+                {all ? ' (All)' : (selectedCount > 0 ? ` (${selectedCount})` : '')}
               </Text>
             </>
           )}
@@ -327,6 +360,7 @@ const styles = StyleSheet.create({
   container: { flex: 1 },
   flex: { flex: 1 },
   center: { alignItems: 'center', justifyContent: 'center' },
+  allNote: { fontSize: 13, fontWeight: '600', marginBottom: 10 },
 
   header: {
     flexDirection: 'row',

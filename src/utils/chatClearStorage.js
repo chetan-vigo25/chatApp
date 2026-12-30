@@ -48,6 +48,20 @@ export const markChatClearedAt = async (chatId, timestamp = Date.now()) => {
   await AsyncStorage.setItem(key, String(Number(timestamp || Date.now())));
 };
 
+// Phase 10 Step 1 — the chat was restored by an admin: forget the local clear
+// time and the deleted-message tombstones so nothing older stays hidden.
+export const forgetChatClear = async (chatId) => {
+  const normalized = normalizeChatStorageId(chatId);
+  if (!normalized) return;
+  const tombKey = `chat_deleted_tombstones_${normalized}`;
+  try { await AsyncStorage.multiRemove([getChatClearedAtKey(normalized), tombKey]); } catch { /* best effort */ }
+  try {
+    // eslint-disable-next-line global-require
+    const mmkvModule = require('react-native-mmkv');
+    if (mmkvModule?.MMKV) new mmkvModule.MMKV().delete(tombKey);
+  } catch { /* MMKV not available */ }
+};
+
 export const getChatClearedAt = async (chatId) => {
   const key = getChatClearedAtKey(chatId);
   if (!key) return 0;
@@ -220,5 +234,29 @@ export const performDurableChatClear = (chatId, opts = {}) => {
 
   _durableClearInFlight.set(normalized, work);
   work.finally(() => _durableClearInFlight.delete(normalized));
+  return work;
+};
+// ─── Phase 10 Step 1: undo a local clear after an admin restore ───────────
+// chat:restored (live) and the REST-list reconcile (missed while offline)
+// both land here. Waits for a clear that is still running on the same chat,
+// and dedupes concurrent restores the same way performDurableChatClear does.
+// App-wide event: { chatIds, reloadList }. ChatList re-reads the REST list
+// when reloadList is set; an open ChatScreen reloads from page 1.
+export const CHAT_RESTORED_EVENT = 'talkstry:chat-restored';
+const _restoreInFlight = new Map(); // chatId -> Promise
+
+export const performChatRestoreLocal = (chatId) => {
+  const normalized = normalizeChatStorageId(chatId);
+  if (!normalized) return Promise.resolve();
+  const existing = _restoreInFlight.get(normalized);
+  if (existing) return existing;
+  const work = (async () => {
+    try { await _durableClearInFlight.get(normalized); } catch (e) { /* ignore */ }
+    try { await forgetChatClear(normalized); } catch (e) { /* best effort */ }
+    try { await getChatDatabaseRef().resetChatAfterRestore(normalized); } catch (e) { /* best effort */ }
+    try { getChatCacheRef().clearMessages(normalized); } catch (e) { /* best effort */ }
+  })();
+  _restoreInFlight.set(normalized, work);
+  work.finally(() => _restoreInFlight.delete(normalized));
   return work;
 };

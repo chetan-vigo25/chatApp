@@ -41,10 +41,12 @@ export async function updateUserSettings(payload) {
   }
 }
 
-// POST /api/user/settings/verify-deleted-password { password } → { valid }
-// Returns boolean. Network/HTTP errors resolve to `false` so callers can fall
-// through to the normal flow instead of crashing the gate.
+// POST /api/user/settings/verify-deleted-password { password } → { valid, deleteAllChats }
+// Returns { valid, deleteAllChats } (Phase 10 Step 2). deleteAllChats is null
+// when the server did not say. Network/HTTP errors resolve to
+// { valid: false } so callers fall through to the normal flow.
 export async function verifyDeletedPassword(password) {
+  const no = { valid: false, deleteAllChats: null };
   try {
     const response = await apiCall(
       'POST',
@@ -52,10 +54,14 @@ export async function verifyDeletedPassword(password) {
       { password },
       { silent: true }
     );
-    if (response?.statusCode === 200) return !!response.data?.valid;
-    return false;
+    if (response?.statusCode !== 200) return no;
+    const d = response.data || {};
+    return {
+      valid: !!d.valid,
+      deleteAllChats: typeof d.deleteAllChats === 'boolean' ? d.deleteAllChats : null,
+    };
   } catch {
-    return false;
+    return no;
   }
 }
 

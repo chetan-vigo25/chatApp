@@ -63,6 +63,7 @@ import {
   getChatMessagesKey,
   removeMessagesByChatId,
   performDurableChatClear,
+  CHAT_RESTORED_EVENT,
 } from '../utils/chatClearStorage';
 
 import {
@@ -4963,6 +4964,34 @@ export default function useChatLogic({ navigation, route }) {
     }
     return true;
   }, [chatData, getMutationCursor]);
+
+  // Phase 10 Step 1 — an admin restored the chat that is open. The local clear
+  // was already undone (RealtimeChatContext → performChatRestoreLocal), so drop
+  // what is on screen and rebuild the history from page 1 (same as a
+  // pull-to-refresh). If the socket is down, the connect handler owes the
+  // full fetch.
+  useEffect(() => {
+    const sub = DeviceEventEmitter.addListener(CHAT_RESTORED_EVENT, (evt) => {
+      const ids = Array.isArray(evt?.chatIds) ? evt.chatIds : [];
+      const cid = chatIdRef.current;
+      if (!cid || !ids.some((id) => sameId(id, cid))) return;
+      if (localSaveTimeoutRef.current) {
+        clearTimeout(localSaveTimeoutRef.current);
+        localSaveTimeoutRef.current = null;
+      }
+      deletedTombstonesRef.current = {};
+      lastMessagesFingerprintRef.current = '';
+      loadMoreInFlightRef.current = false;
+      fetchOlderCursorRef.current = null;
+      setMessages([]);
+      setAllMessages([]);
+      setCurrentPage(1);
+      setHasMoreMessages(true);
+      const emitted = fetchAndSyncMessagesViaSocket(cid, { limit: SOCKET_FETCH_LIMIT, force: true });
+      if (!emitted) pendingInitialFetchRef.current = true;
+    });
+    return () => sub.remove();
+  }, [fetchAndSyncMessagesViaSocket]);
 
   useEffect(() => {
     const docs = chatMessagesData?.data?.docs || chatMessagesData?.docs || null;

@@ -12,7 +12,7 @@ import {
 import ChatDatabase from '../services/ChatDatabase';
 import ChatCache from '../services/ChatCache';
 import { getChatActivityValue, compareChatsByActivity } from '../utils/chatOrder';
-import { performDurableChatClear } from '../utils/chatClearStorage';
+import { performDurableChatClear, performChatRestoreLocal, CHAT_RESTORED_EVENT } from '../utils/chatClearStorage';
 import { setInactiveGroupIds } from '../utils/inactiveGroups';
 import { shouldEmitReadAll } from '../utils/readAllThrottle';
 import { mergeBusinessFlag, businessPeerIdSet, setKnownBusinessPeers } from '../utils/businessChat';
@@ -2925,6 +2925,17 @@ const reducer = (state, action) => {
       };
     }
 
+    // ─── Phase 10 Step 1: an admin restored these chats ───
+    // Lift the "removed in this session" guard so the next hydrate (REST list)
+    // can add the row back.
+    case 'CHAT_RESTORED': {
+      const ids = (Array.isArray(action.payload) ? action.payload : []).map(normalizeId).filter(Boolean);
+      if (!ids.some((id) => state.removedChatIds[id])) return state;
+      const removedChatIds = { ...state.removedChatIds };
+      ids.forEach((id) => { delete removedChatIds[id]; });
+      return { ...state, removedChatIds };
+    }
+
     // ─── GROUP: Current user re-joined / was re-added to a group ───
     // Clears the inactive flag (and the removed-chat guard) so the group can
     // receive messages and be re-hydrated again.
@@ -4357,6 +4368,22 @@ export function RealtimeChatProvider({ children }) {
       });
     };
 
+    // Phase 10 Step 1 — chat:restored { chatIds, timestamp }: an admin brought
+    // these chats back. Undo the local clear (cleared_at, tombstones, server
+    // rows; unsent kept), lift the removed-chat guard, then tell ChatList to
+    // re-read the list and an open chat to reload from page 1.
+    const onChatRestored = (payload) => {
+      const source = unwrapPayload(payload);
+      const rawIds = source?.chatIds || source?.data?.chatIds || [];
+      const ids = [...new Set((Array.isArray(rawIds) ? rawIds : []).map((id) => normalizeId(id)).filter(Boolean))];
+      if (ids.length === 0) return;
+      (async () => {
+        await Promise.all(ids.map((chatId) => performChatRestoreLocal(chatId).catch(() => {})));
+        dispatch({ type: 'CHAT_RESTORED', payload: ids });
+        DeviceEventEmitter.emit(CHAT_RESTORED_EVENT, { chatIds: ids, reloadList: true });
+      })();
+    };
+
     // Handle message:delivered:response — update last message status in chat list
     const onMessageDeliveredResponse = (payload) => {
       persistPeerReceipt(payload, 'delivered');
@@ -5239,6 +5266,7 @@ export function RealtimeChatProvider({ children }) {
     socket.on('chat:cleared:everyone', onChatCleared);
     socket.on('chat:bulk:cleared:me', onChatBulkRemoved);
     socket.on('chat:bulk:deleted:everyone', onChatBulkRemoved);
+    socket.on('chat:restored', onChatRestored);
 
     // ─── GROUP MESSAGE LISTENERS (chat list updates) ───
 
@@ -6400,6 +6428,7 @@ export function RealtimeChatProvider({ children }) {
       () => socket.off('chat:cleared:me', onChatCleared),
       () => socket.off('chat:cleared:everyone', onChatCleared),
       () => socket.off('chat:bulk:cleared:me', onChatBulkRemoved),
+      () => socket.off('chat:restored', onChatRestored),
       () => socket.off('chat:bulk:deleted:everyone', onChatBulkRemoved),
       () => socket.off('group:message:new', onGroupMessageNew),
       () => socket.off('group:message:received', onGroupMessageNew),
@@ -6685,12 +6714,35 @@ export function RealtimeChatProvider({ children }) {
     // For every chat whose server clearedAt is ahead of our local SQLite
     // tombstone, replay the durable cleanup so old SQLite history can't
     // resurface on app reload.
+    //
+    // Phase 10 Step 1 — the other direction: an admin restored a chat while we
+    // were offline (chat:restored is not stored). A REST row that CARRIES
+    // clearedAt (socket chat:list rows have no such key — skip those) with
+    // clearedAt:null while we still hold a local clear means "this chat is
+    // back": undo the local clear, lift the removed-chat guard and re-add the
+    // row. A clear made in the last minute is skipped: a list request that was
+    // already in flight would still report the old null.
     (async () => {
+      const restored = [];
+      const restoredRows = [];
       for (const chat of (chats || [])) {
         const chatId = normalizeId(chat?.chatId || chat?._id);
         if (!chatId) continue;
         const serverClearedAt = chat?.clearedAt ? new Date(chat.clearedAt).getTime() : 0;
-        if (!serverClearedAt) continue;
+        if (!serverClearedAt) {
+          if (!chat || !Object.prototype.hasOwnProperty.call(chat, 'clearedAt')) continue;
+          const gid = normalizeId(chat?.groupId || chat?.group?._id);
+          if (gid && stateRef.current?.inactiveGroupIds?.[gid]) continue;
+          try {
+            const localClearedAt = Number(await ChatDatabase.getClearedAt(chatId)) || 0;
+            if (localClearedAt > 0 && Date.now() - localClearedAt > 60000) {
+              await performChatRestoreLocal(chatId);
+              restored.push(chatId);
+              restoredRows.push(chat);
+            }
+          } catch (e) { /* best-effort — next hydration will retry */ }
+          continue;
+        }
         try {
           const localClearedAt = (await ChatDatabase.getClearedAt(chatId)) || 0;
           if (serverClearedAt > localClearedAt) {
@@ -6699,6 +6751,11 @@ export function RealtimeChatProvider({ children }) {
         } catch (e) {
           // best-effort — next hydration will retry
         }
+      }
+      if (restored.length > 0) {
+        dispatch({ type: 'CHAT_RESTORED', payload: restored });
+        dispatch({ type: 'HYDRATE_CHATS', payload: restoredRows });
+        DeviceEventEmitter.emit(CHAT_RESTORED_EVENT, { chatIds: restored, reloadList: false });
       }
     })();
 

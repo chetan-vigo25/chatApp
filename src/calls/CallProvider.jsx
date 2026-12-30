@@ -3097,7 +3097,7 @@ export const CallProvider = ({ children }) => {
     let ack;
     try {
       ack = await ringCall({
-        callId: signalId, toUserIds: peerIds, media, isGroup, groupName: opts.groupName,
+        callId: signalId, toUserIds: peerIds, media, isGroup, groupId: opts.groupId, groupName: opts.groupName,
       });
     } catch (err) {
       // No ring timeout is armed yet — never leave the ringback looping.
@@ -3815,6 +3815,7 @@ export const CallProvider = ({ children }) => {
         toUserIds: invitees.map((p) => p.id),
         media: snap.media,
         isGroup: true,
+        groupId: snap.groupId,
         groupName: snap.groupName,
       });
       invitees.forEach((p) => notifyIncomingCall({ peerId: p.id, media: snap.media, callId: inviteSigId }));

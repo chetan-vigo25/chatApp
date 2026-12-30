@@ -14,6 +14,7 @@ import {
   Dimensions,
   BackHandler,
   Keyboard,
+  DeviceEventEmitter,
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useTheme } from '../../contexts/ThemeContext';
@@ -43,7 +44,7 @@ import { primeDeviceContactsIndex } from '../../services/SaveContactService';
 import { subscribeSessionReset } from '../../services/sessionEvents';
 import { prewarmChat, prewarmChats } from '../../services/ChatPrewarm';
 import { apiCall } from '../../Config/Https';
-import { normalizeChatStorageId, removeMessagesByChatId } from '../../utils/chatClearStorage';
+import { normalizeChatStorageId, removeMessagesByChatId, CHAT_RESTORED_EVENT } from '../../utils/chatClearStorage';
 import { orderChatsForDisplay } from '../../utils/chatOrder';
 import { buildQuery, contactMatchScore } from '../../utils/contactSearch';
 import useUserDirectorySearch from '../../hooks/useUserDirectorySearch';
@@ -492,6 +493,8 @@ export default function ChatList({ navigation }) {
   const [deletedPwdSet, setDeletedPwdSet] = useState(false);
   const [armedChatIds, setArmedChatIds] = useState([]);
   const [armedScope, setArmedScope] = useState('me');
+  // Phase 10 Step 2: the account's deleteAllChats — every chat is already armed.
+  const [armedAll, setArmedAll] = useState(false);
   const [isArming, setIsArming] = useState(false);
   const [bulkDeleteModalVisible, setBulkDeleteModalVisible] = useState(false);
   const [isBulkDeleting, setIsBulkDeleting] = useState(false);
@@ -1123,6 +1126,7 @@ export default function ChatList({ navigation }) {
           setDeletedPwdSet(cached === '1');
           setArmedChatIds(config?.chatIds || []);
           setArmedScope(config?.scope || 'me');
+          setArmedAll(config?.all === true);
         } catch {}
 
         try {
@@ -1130,6 +1134,7 @@ export default function ChatList({ navigation }) {
           if (!active) return;
           const isSet = !!settings?.chat?.hasDeletedPassword;
           setDeletedPwdSet(isSet);
+          if (typeof settings?.chat?.deleteAllChats === 'boolean') setArmedAll(settings.chat.deleteAllChats);
           await markDeletedPasswordSet(isSet);
         } catch {
           /* offline — keep the cached flag */
@@ -1145,6 +1150,10 @@ export default function ChatList({ navigation }) {
   // deleted-chats password is entered.
   const onBulkAddToDeletedChats = useCallback(async () => {
     if (isArming || selectedChatIds.length === 0) return;
+    if (armedAll) {
+      Alert.alert('Already included', 'All chats are already included, including new ones.');
+      return;
+    }
 
     const already = new Set(armedChatIds.map(String));
     const picked = selectedChatIds.map((id) => String(id)).filter(Boolean);
@@ -1163,7 +1172,7 @@ export default function ChatList({ navigation }) {
     setIsArming(true);
     try {
       const merged = [...armedChatIds.map(String), ...fresh];
-      const saved = await saveDeletedChatConfig({ scope: armedScope, chatIds: merged });
+      const saved = await saveDeletedChatConfig({ scope: armedScope, all: false, chatIds: merged });
       if (!saved) throw new Error('save failed');
 
       setArmedChatIds(saved.chatIds);
@@ -1180,7 +1189,7 @@ export default function ChatList({ navigation }) {
     } finally {
       setIsArming(false);
     }
-  }, [isArming, selectedChatIds, armedChatIds, armedScope, exitSelectionMode]);
+  }, [isArming, selectedChatIds, armedChatIds, armedScope, armedAll, exitSelectionMode]);
 
   // ── First load after login: fetch until the list is actually there ────────
   //
@@ -1989,6 +1998,17 @@ export default function ChatList({ navigation }) {
     }
   }, [chatsData, hydrateChats]);
 
+  // Phase 10 Step 1 — chat:restored: re-read the REST list so the restored row
+  // comes back with its name, picture and last message (the hydrate effect
+  // above applies it, including the group archived-flag fix).
+  useEffect(() => {
+    const sub = DeviceEventEmitter.addListener(CHAT_RESTORED_EVENT, (evt) => {
+      if (!evt?.reloadList) return;
+      dispatch(chatListData(''));
+    });
+    return () => sub.remove();
+  }, [dispatch]);
+
   // ─── ACTION SHEET OPTIONS ───
 
   const actionSheetOptions = useMemo(() => {
@@ -2340,15 +2360,17 @@ export default function ChatList({ navigation }) {
             const iconColor = theme.colors.primaryTextColor;
             // Every selected chat is already armed → nothing left to add.
             const armedSet = new Set(armedChatIds.map(String));
-            const allArmed = selectedChatIds.length > 0
-              && selectedChatIds.every((id) => armedSet.has(String(id)));
+            const allArmed = armedAll || (selectedChatIds.length > 0
+              && selectedChatIds.every((id) => armedSet.has(String(id))));
             return (
               <View style={styles.headerRight}>
                 {/* Add to deleted chats — only when a deleted-chats password exists */}
                 {deletedPwdSet && (
                   <TouchableOpacity
                     onPress={onBulkAddToDeletedChats}
-                    disabled={isArming || allArmed}
+                    disabled={isArming || (allArmed && !armedAll)}
+                    accessibilityRole="button"
+                    accessibilityLabel="Add to deleted chats"
                     activeOpacity={0.6}
                     style={[styles.headerBtn, { backgroundColor: btnBg, opacity: (isArming || allArmed) ? 0.45 : 1 }]}
                   >

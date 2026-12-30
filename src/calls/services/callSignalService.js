@@ -149,11 +149,18 @@ const sendAnswererLocation = (res) => {
 //   { ok, busy, busyUserIds, ringingUserIds }
 // If the server doesn't ack within the timeout (older server / offline), resolve
 // optimistically as "not busy" so the call still proceeds via WebRTC.
-export const ringCall = ({ callId, toUserIds, media, isGroup, groupName }) => new Promise((resolve) => {
+//
+// Phase 10 Step 3: a group call also sends `groupId` (24-hex Mongo id), so the
+// server can link the call to the group — the callees then get it back on
+// call:incoming and their own log rows carry the group. 1:1 calls send none.
+const MONGO_ID_RE = /^[a-f0-9]{24}$/i;
+export const ringCall = ({ callId, toUserIds, media, isGroup, groupId, groupName }) => new Promise((resolve) => {
   let settled = false;
   const done = (res) => { if (!settled) { settled = true; resolve(res || { ok: true, busy: false }); } };
+  const gid = isGroup && groupId && MONGO_ID_RE.test(String(groupId)) ? String(groupId) : null;
   const payload = {
     callId, toUserIds, media, isGroup: !!isGroup, groupName: groupName || null,
+    ...(isGroup ? { groupId: gid } : {}),
     // Instant, synchronous cache read — zero added latency on the ring.
     location: instantCallLocation(),
   };
